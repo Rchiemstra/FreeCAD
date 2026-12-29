@@ -21,6 +21,8 @@
  *                                                                          *
  ***************************************************************************/
 
+#include <unordered_set>
+
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <TopoDS.hxx>
@@ -763,11 +765,15 @@ namespace
 // namespace as it's an implementation detail of getAssemblyComponents.
 void collectComponentsRecursively(
     const std::vector<App::DocumentObject*>& objects,
-    std::vector<App::DocumentObject*>& results
+    std::vector<App::DocumentObject*>& results,
+    std::unordered_set<const App::DocumentObject*>& visited
 )
 {
     for (auto* obj : objects) {
         if (!obj || isSuppressedLinkElement(obj)) {
+            continue;
+        }
+        if (!visited.insert(obj).second) {
             continue;
         }
 
@@ -778,7 +784,7 @@ void collectComponentsRecursively(
                 results.push_back(asmLink);
             }
             else {
-                collectComponentsRecursively(asmLink->Group.getValues(), results);
+                collectComponentsRecursively(asmLink->Group.getValues(), results, visited);
             }
             continue;
         }
@@ -797,7 +803,7 @@ void collectComponentsRecursively(
             continue;
         }
         else if (auto* group = freecad_cast<App::DocumentObjectGroup*>(obj)) {
-            collectComponentsRecursively(group->Group.getValues(), results);
+            collectComponentsRecursively(group->Group.getValues(), results, visited);
             continue;
         }
         else if (auto* link = freecad_cast<App::Link*>(obj)) {
@@ -828,7 +834,9 @@ std::vector<App::DocumentObject*> getAssemblyComponents(const AssemblyObject* as
     }
 
     std::vector<App::DocumentObject*> components;
-    collectComponentsRecursively(assembly->Group.getValues(), components);
+    std::unordered_set<const App::DocumentObject*> visited;
+    visited.insert(assembly);
+    collectComponentsRecursively(assembly->Group.getValues(), components, visited);
     return components;
 }
 
