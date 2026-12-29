@@ -24,6 +24,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include <Gui/Application.h>
 #include <Gui/Utilities.h>
 #include <Gui/StyleParameters/Gradient.h>
@@ -180,8 +182,20 @@ TEST_F(ParameterManagerTest, ParameterListing)
     EXPECT_TRUE(paramNames.contains("Margin"));
     EXPECT_TRUE(paramNames.contains("Padding"));
 
-    // Should not contain duplicates (BaseSize should appear only once)
-    EXPECT_EQ(paramNames.count("BaseSize"), 1);
+    EXPECT_TRUE(std::is_sorted(params.begin(), params.end(), [](const auto& a, const auto& b) {
+        return a.name < b.name;
+    }));
+    EXPECT_EQ(std::count_if(params.begin(), params.end(), [](const auto& param) {
+        return param.name == "BaseSize";
+    }), 1);
+    const auto listed = std::find_if(params.begin(), params.end(), [](const auto& param) {
+        return param.name == "BaseSize";
+    });
+    ASSERT_NE(listed, params.end());
+    const auto selected = manager.parameter("BaseSize");
+    ASSERT_TRUE(selected.has_value());
+    EXPECT_EQ(listed->value, selected->value);
+    EXPECT_EQ(listed->value, "16px");
 }
 
 // Test expression retrieval

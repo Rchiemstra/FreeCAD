@@ -446,8 +446,8 @@ std::list<Parameter> ParameterManager::parameters() const
 {
     std::set<Parameter, Parameter::NameComparator> result;
 
-    // we need to traverse it in reverse order so more important tokens will take precedence
-    for (const ParameterSource* source : _sources | std::views::reverse) {
+    // Sources are stored in priority order, so insert higher-priority parameters first.
+    for (const ParameterSource* source : _sources) {
         for (const Parameter& parameter : source->all()) {
             result.insert(parameter);
         }
