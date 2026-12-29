@@ -26,6 +26,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <yaml-cpp/yaml.h>
 
 #include <Gui/Application.h>
 #include <Gui/StyleParameters/ParameterManager.h>
@@ -208,4 +209,115 @@ TEST_F(YamlParameterSourceTest, FlushAndReloadPreservesSequenceValue)
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->holds<Tuple>());
     EXPECT_EQ(result->get<Tuple>().size(), 2);
+}
+
+TEST_F(YamlParameterSourceTest, MissingPathClearsParametersAndBecomesFlushTarget)
+{
+    auto source = loadYaml("Param: 10px\n");
+    const auto missing = tempDir.path() / "missing.yaml";
+    source.changeFilePath(missing.string());
+    EXPECT_TRUE(source.all().empty());
+    EXPECT_FALSE(source.get("Param").has_value());
+    source.define({.name = "New", .value = "20px"});
+    source.flush();
+    YamlParameterSource saved(missing.string());
+    ASSERT_TRUE(saved.get("New").has_value());
+    EXPECT_EQ(saved.get("New")->value, "20px");
+}
+
+TEST_F(YamlParameterSourceTest, ReloadAfterDeletionClearsParameters)
+{
+    auto source = loadYaml("Param: 10px\n");
+    std::filesystem::remove(tempPath);
+    source.reload();
+    EXPECT_TRUE(source.all().empty());
+    EXPECT_FALSE(source.get("Param").has_value());
+}
+
+TEST_F(YamlParameterSourceTest, InvalidPathChangePreservesParametersAndPath)
+{
+    auto source = loadYaml("Param: 10px\n");
+    const auto invalid = tempDir.path() / "invalid.yaml";
+    {
+        std::ofstream out(invalid);
+        out << "First: 1px\n? [complex, key]\n: value\n";
+    }
+    EXPECT_THROW(source.changeFilePath(invalid.string()), YAML::Exception);
+    ASSERT_TRUE(source.get("Param").has_value());
+    EXPECT_EQ(source.get("Param")->value, "10px");
+    EXPECT_EQ(source.all().size(), 1);
+    source.reload();
+    ASSERT_TRUE(source.get("Param").has_value());
+    source.flush();
+    YamlParameterSource original(tempPath.string());
+    EXPECT_TRUE(original.get("Param").has_value());
+    EXPECT_THROW(YamlParameterSource(invalid.string()), YAML::Exception);
+}
+
+TEST_F(YamlParameterSourceTest, InvalidReloadPreservesParameters)
+{
+    auto source = loadYaml("Param: 10px\n");
+    {
+        std::ofstream out(tempPath);
+        out << "First: 1px\n? [complex, key]\n: value\n";
+    }
+    EXPECT_THROW(source.reload(), YAML::Exception);
+    ASSERT_TRUE(source.get("Param").has_value());
+    EXPECT_EQ(source.get("Param")->value, "10px");
+    EXPECT_EQ(source.all().size(), 1);
+}
+
+TEST_F(YamlParameterSourceTest, MissingResourceDoesNotBecomeReadOnly)
+{
+    auto source = loadYaml("Param: 10px\n");
+    source.changeFilePath(":/nonexistent/style-parameters-test.yaml");
+    EXPECT_TRUE(source.all().empty());
+    EXPECT_FALSE(source.get("Param").has_value());
+    EXPECT_FALSE(source.metadata.options.testFlag(ParameterSourceOption::ReadOnly));
+}
+
+TEST_F(YamlParameterSourceTest, MalformedSyntaxPreservesParametersAndPath)
+{
+    auto source = loadYaml("Param: 10px\n");
+    const auto invalid = tempDir.path() / "malformed.yaml";
+    {
+        std::ofstream out(invalid);
+        out << "Param: [\n";
+    }
+    EXPECT_THROW(source.changeFilePath(invalid.string()), YAML::Exception);
+    ASSERT_TRUE(source.get("Param").has_value());
+    EXPECT_EQ(source.get("Param")->value, "10px");
+    source.reload();
+    source.flush();
+    EXPECT_THROW(YamlParameterSource(invalid.string()), YAML::Exception);
+    {
+        std::ofstream out(tempPath);
+        out << "Param: [\n";
+    }
+    EXPECT_THROW(source.reload(), YAML::Exception);
+    ASSERT_TRUE(source.get("Param").has_value());
+    EXPECT_EQ(source.get("Param")->value, "10px");
+}
+
+TEST_F(YamlParameterSourceTest, InvalidResourcePreservesStateBeforeValidResourceLoad)
+{
+    auto source = loadYaml("Original: 10px\n");
+    EXPECT_THROW(
+        source.changeFilePath(":/style-parameters-tests/f108-malformed-resource.yaml"),
+        YAML::Exception
+    );
+    ASSERT_TRUE(source.get("Original").has_value());
+    EXPECT_EQ(source.get("Original")->value, "10px");
+    EXPECT_EQ(source.all().size(), 1);
+    EXPECT_FALSE(source.metadata.options.testFlag(ParameterSourceOption::ReadOnly));
+    EXPECT_NO_THROW(source.reload());
+    ASSERT_TRUE(source.get("Original").has_value());
+    EXPECT_EQ(source.get("Original")->value, "10px");
+
+    source.changeFilePath(":/style-parameters-tests/f108-valid-resource.yaml");
+    EXPECT_FALSE(source.get("Original").has_value());
+    ASSERT_TRUE(source.get("ResourceParam").has_value());
+    EXPECT_EQ(source.get("ResourceParam")->value, "20px");
+    EXPECT_EQ(source.all().size(), 1);
+    EXPECT_TRUE(source.metadata.options.testFlag(ParameterSourceOption::ReadOnly));
 }
