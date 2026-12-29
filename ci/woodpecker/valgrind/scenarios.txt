@@ -35,6 +35,7 @@ Assembly_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	joints a
 AssemblyGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	view providers
 AssemblyDragGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	dragging parts
 CAM_tests_run	native	*	src/Mod/CAM/* tests/src/Mod/CAM/*	toolpaths
+CAMSegment_tests_run	native	*	src/Mod/CAM/PathSimulator/* tests/src/Mod/CAM/App/MillPathSegment.cpp	simulator arc steps
 Fem_tests_run	native	*	src/Mod/Fem/* tests/src/Mod/Fem/*	finite element properties
 Inspection_tests_run	native	*	src/Mod/Inspection/* tests/src/Mod/Inspection/*	inspection properties
 Material_tests_run	native	*	src/Mod/Material/* tests/src/Mod/Material/*	material models and libraries

@@ -12,6 +12,7 @@ Assembly_tests_run
 AssemblyGui_tests_run
 AssemblyDragGui_tests_run
 CAM_tests_run
+CAMSegment_tests_run
 Fem_tests_run
 Inspection_tests_run
 Material_tests_run
