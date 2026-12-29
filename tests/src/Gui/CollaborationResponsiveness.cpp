@@ -616,6 +616,60 @@ TEST_F(CollaborationResponsivenessTest, slowPropertyEditShowsProgressUntilComple
     EXPECT_EQ(_source->Label.getStrValue(), "Edited");
 }
 
+TEST_F(CollaborationResponsivenessTest, propertyEditKeepsEnumerationChoices)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(_source);
+    ASSERT_NE(feature, nullptr);
+    auto* custom = dynamic_cast<App::PropertyEnumeration*>(
+        _source->addDynamicProperty("App::PropertyEnumeration", "Size"));
+    ASSERT_NE(custom, nullptr);
+    custom->setEnums(std::vector<std::string> {"1/4 in", "3/8\"", "5/8 in"});
+
+    const auto edit = [this](App::PropertyEnumeration& property, const std::string& choice) {
+        SCOPED_TRACE(property.getName());
+        const auto choices = property.getEnumVector();
+        const bool isCustom = property.getEnum().isCustom();
+        const auto value = Gui::copyPropertyValueFromPythonRhs(property, "'" + choice + "'");
+        ASSERT_TRUE(value);
+        const auto outcome = Gui::submitDocumentPropertyEdit(
+            *_document,
+            {{_document->collaborationObjectIdentity(*_source), property.getName(), *value}});
+        ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+        ASSERT_TRUE(QTest::qWaitFor([&] {
+            return !Gui::documentExecutionLaneBusy(*_document);
+        }, 5000));
+        EXPECT_STREQ(property.getValueAsString(), choice.c_str());
+        EXPECT_EQ(property.getEnumVector(), choices);
+        EXPECT_EQ(property.getEnum().isCustom(), isCustom);
+    };
+    ASSERT_FALSE(feature->Enum.getEnum().isCustom());
+    edit(feature->Enum, "Two");
+    edit(*custom, "3/8\"");
+
+    EXPECT_FALSE(Gui::copyPropertyValueFromPythonRhs(feature->Enum, "'Unknown'"));
+    EXPECT_FALSE(Gui::copyPropertyValueFromPythonRhs(*custom, "'Unknown'"));
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditChecksUnitOfQuantity)
+{
+    auto* length = dynamic_cast<App::PropertyQuantity*>(
+        _source->addDynamicProperty("App::PropertyQuantity", "Diameter"));
+    ASSERT_NE(length, nullptr);
+    length->setUnit(Base::Unit::Length);
+
+    EXPECT_FALSE(Gui::copyPropertyValueFromPythonRhs(*length, "'2 deg'"));
+    const auto value = Gui::copyPropertyValueFromPythonRhs(*length, "'2 mm'");
+    ASSERT_TRUE(value);
+    const auto outcome = Gui::submitDocumentPropertyEdit(
+        *_document, {{_document->collaborationObjectIdentity(*_source), "Diameter", *value}});
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return !Gui::documentExecutionLaneBusy(*_document);
+    }, 5000));
+    EXPECT_DOUBLE_EQ(length->getValue(), 2.0);
+    EXPECT_EQ(length->getUnit(), Base::Unit::Length);
+}
+
 TEST_F(CollaborationResponsivenessTest, joinedRecomputeSharesProgressAndRespectsStatusBarPreference)
 {
     auto* window = Gui::MainWindow::getInstance();

@@ -17,6 +17,8 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/Property.h>
+#include <App/PropertyStandard.h>
+#include <App/PropertyUnits.h>
 #include <App/RecoverySnapshot.h>
 #include <App/MutationClassification.h>
 #include <App/RecoveryAdmission.h>
@@ -342,6 +344,13 @@ std::optional<std::string> copyPropertyValueFromPythonRhs(
         static_cast<App::Property*>(schema.getTypeId().createInstance()));
     if (!staged) {
         return std::nullopt;
+    }
+    // The new value is checked against the choices or the unit of the edited property.
+    if (staged->isDerivedFrom<App::PropertyEnumeration>()) {
+        staged->Paste(schema);
+    }
+    else if (auto* quantity = freecad_cast<App::PropertyQuantity*>(staged.get())) {
+        quantity->setUnit(static_cast<const App::PropertyQuantity&>(schema).getUnit());
     }
 
     try {
