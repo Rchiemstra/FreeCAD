@@ -1547,7 +1547,7 @@ std::vector<SelectionObject> SelectionSingleton::selStackGet(
         if (index >= (int)_SelStackForward.size()) {
             return {};
         }
-        item = &_SelStackBack[_SelStackForward.size() - 1 - index];
+        item = &_SelStackForward[index];
     }
 
     std::list<_SelObj> selList;

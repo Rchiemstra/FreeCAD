@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <QByteArray>
+
 #include <string>
 #include <vector>
 
@@ -11,7 +13,10 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <Gui/Selection/Selection.h>
+#include <Gui/Selection/SelectionObject.h>
 #include <Gui/Selection/SoFCUnifiedSelection.h>
+
+#include "QtApplicationEnvironment.h"
 
 namespace
 {
@@ -165,4 +170,44 @@ TEST(SelectionPickPolicyTest, keepsPreferredPickWhenNoCandidatePassesGate)
     };
 
     EXPECT_EQ(Gui::SelectionPickPolicy::choosePreferredPick(candidates), 0U);
+}
+
+TEST(SelectionHistoryTest, forwardEntriesAreNearestFirst)
+{
+    constexpr auto marker = "FREECAD_SELECTION_HISTORY_CHILD";
+    if (qEnvironmentVariableIsEmpty(marker)) {
+        Gui::Test::ensureGuiApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("SelectionHistoryTest.forwardEntriesAreNearestFirst"),
+            QString::fromLatin1(marker));
+        return;
+    }
+
+    Gui::Test::ensureGuiApplication();
+    auto& app = App::GetApplication();
+    auto* doc = app.newDocument("selection_history", "testUser");
+    ASSERT_NE(doc, nullptr);
+    auto& selection = Gui::Selection();
+    for (const char* name : {"First", "Second", "Third", "Fourth"}) {
+        ASSERT_NE(doc->addObject("App::FeatureTest", name), nullptr);
+        selection.clearSelection();
+        ASSERT_TRUE(selection.addSelection(doc->getName(), name));
+        selection.selStackPush();
+    }
+
+    selection.selStackGoBack();
+    auto forward = selection.selStackGet(nullptr, Gui::ResolveMode::OldStyleElement, -1);
+    ASSERT_EQ(forward.size(), 1U);
+    EXPECT_STREQ(forward[0].getFeatName(), "Fourth");
+    EXPECT_TRUE(selection.selStackGet(nullptr, Gui::ResolveMode::OldStyleElement, -2).empty());
+
+    selection.selStackGoBack();
+    forward = selection.selStackGet(nullptr, Gui::ResolveMode::OldStyleElement, -1);
+    ASSERT_EQ(forward.size(), 1U);
+    EXPECT_STREQ(forward[0].getFeatName(), "Third");
+    forward = selection.selStackGet(nullptr, Gui::ResolveMode::OldStyleElement, -2);
+    ASSERT_EQ(forward.size(), 1U);
+    EXPECT_STREQ(forward[0].getFeatName(), "Fourth");
+    selection.clearSelection();
+    app.closeDocument(doc->getName());
 }
