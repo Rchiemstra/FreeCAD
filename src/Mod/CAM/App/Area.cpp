@@ -1965,6 +1965,7 @@ std::vector<shared_ptr<Area>> Area::makeSections(
                 if (hitMax) {
                     continue;
                 }
+                hitMax = true;
                 double zNew = zMax - myParams.SectionTolerance;
                 AREA_WARN("hit top " << z << ',' << zMax << ',' << zNew);
                 z = zNew;
