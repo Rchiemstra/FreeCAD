@@ -764,12 +764,15 @@ namespace
 void collectComponentsRecursively(
     const std::vector<App::DocumentObject*>& objects,
     std::vector<App::DocumentObject*>& results,
-    std::unordered_set<App::DocumentObject*>& visited
+    std::unordered_set<const App::DocumentObject*>& visited
 )
 {
     for (auto* obj : objects) {
+        if (!obj || isSuppressedLinkElement(obj)) {
+            continue;
+        }
         // A component can belong to both the assembly and a plain group within it.
-        if (!obj || !visited.insert(obj).second || isSuppressedLinkElement(obj)) {
+        if (!visited.insert(obj).second) {
             continue;
         }
 
@@ -830,7 +833,8 @@ std::vector<App::DocumentObject*> getAssemblyComponents(const AssemblyObject* as
     }
 
     std::vector<App::DocumentObject*> components;
-    std::unordered_set<App::DocumentObject*> visited;
+    std::unordered_set<const App::DocumentObject*> visited;
+    visited.insert(assembly);
     collectComponentsRecursively(assembly->Group.getValues(), components, visited);
     return components;
 }

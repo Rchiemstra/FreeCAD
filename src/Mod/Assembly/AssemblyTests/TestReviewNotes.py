@@ -3839,6 +3839,210 @@ class TestReviewNotesGui(unittest.TestCase):
             App.removeDocumentObserver(obs)
             AssemblyGui.resetReviewNoteTestHooks()
 
+    def test_gui_apply_visual_frame_rolls_back_coin_state_on_exception(self):
+        """An exception inside applyVisualFrame must roll back Coin nodes and properties."""
+        operation = "Transactional applyVisualFrame rolls back Coin state on exception"
+        _msg("  Test '{}'".format(operation))
+        import FreeCADGui as Gui
+        import AssemblyGui
+        from pivy import coin
+
+        if not hasattr(AssemblyGui, "setReviewNoteTestInjectThrowAfterCoords"):
+            self.fail(
+                "{} requires ASSEMBLY_ENABLE_TEST_HOOKS "
+                "(build with ENABLE_DEVELOPER_TESTS=ON)".format(operation)
+            )
+
+        def _coin_visual_state(view_object):
+            root = view_object.RootNode
+            sa_manip = coin.SoSearchAction()
+            sa_manip.setType(coin.SoTransformManip.getClassTypeId())
+            sa_manip.setInterest(coin.SoSearchAction.ALL)
+            sa_manip.setSearchingAll(True)
+            sa_manip.apply(root)
+            manip_paths = sa_manip.getPaths()
+            self.assertEqual(
+                manip_paths.getLength(),
+                1,
+                "{} expected one TranslateManip in RootNode".format(operation),
+            )
+            manip = manip_paths[0].getTail()
+            tx, ty, tz = manip.translation.getValue().getValue()
+
+            sa_coords = coin.SoSearchAction()
+            sa_coords.setType(coin.SoCoordinate3.getClassTypeId())
+            sa_coords.setInterest(coin.SoSearchAction.ALL)
+            sa_coords.setSearchingAll(True)
+            sa_coords.apply(root)
+            coord_paths = sa_coords.getPaths()
+            self.assertEqual(
+                coord_paths.getLength(),
+                1,
+                "{} expected one SoCoordinate3 in RootNode".format(operation),
+            )
+            coord_node = coord_paths[0].getTail()
+            points = [
+                App.Vector(*coord_node.point[i].getValue())
+                for i in range(coord_node.point.getNum())
+            ]
+            return App.Vector(tx, ty, tz), points
+
+        data = CommandReviewNote.normalize_review_note_target(
+            self.assembly, self.box, "Face6", picked_point=App.Vector(5, 10, 30)
+        )
+        note = CommandReviewNote.create_review_note(
+            self.assembly,
+            data,
+            ["Rollback frame"],
+            text_offset=App.Vector(40, 0, 0),
+            open_transaction=False,
+        )
+        vo = note.ViewObject
+        Gui.updateGui()
+        coin.SoDB.getSensorManager().processDelayQueue(0)
+        Gui.updateGui()
+        AssemblyGui.resetReviewNoteTestHooks()
+
+        old_end = App.Vector(vo.LeaderEnd)
+        old_half = App.Vector(vo.LeaderHalfExtent)
+        old_trans, old_coords = _coin_visual_state(vo)
+        self.assertEqual(len(old_coords), 2, operation)
+        self.assertTrue(old_trans.isEqual(App.Vector(note.TextPosition), 1e-4), operation)
+        self.assertTrue(old_coords[1].isEqual(old_end, 1e-4), operation)
+
+        snapshots = []
+
+        class _Obs:
+            def slotChangedObject(self, obj, prop):
+                if obj is note and prop == "TextPosition":
+                    trans, coords = _coin_visual_state(vo)
+                    snapshots.append(
+                        (
+                            App.Vector(vo.LeaderEnd),
+                            App.Vector(vo.LeaderHalfExtent),
+                            trans,
+                            coords,
+                        )
+                    )
+
+        obs = _Obs()
+        App.addDocumentObserver(obs)
+        try:
+            # 1) Single fault in signalSyncLeaderVisual: TextPosition observer must see
+            #    the previous consistent frame for both properties and Coin nodes.
+            AssemblyGui.setReviewNoteTestInjectThrowAfterCoords(1)
+            note.TextPosition = App.Vector(55, 18, 0)
+            self.assertEqual(len(snapshots), 1, operation)
+            obs_end, obs_half, obs_trans, obs_coords = snapshots[0]
+            self.assertTrue(
+                obs_end.isEqual(old_end, 1e-4),
+                "{} observer LeaderEnd={} != old={}".format(operation, obs_end, old_end),
+            )
+            self.assertTrue(
+                obs_half.isEqual(old_half, 1e-4),
+                "{} observer LeaderHalfExtent={} != old={}".format(operation, obs_half, old_half),
+            )
+            self.assertTrue(
+                obs_trans.isEqual(old_trans, 1e-4),
+                "{} observer Coin translation={} != old={}".format(operation, obs_trans, old_trans),
+            )
+            self.assertEqual(len(obs_coords), len(old_coords), operation)
+            for idx, (got, exp) in enumerate(zip(obs_coords, old_coords)):
+                self.assertTrue(
+                    got.isEqual(exp, 1e-4),
+                    "{} observer Coin coord[{}]={} != old={}".format(operation, idx, got, exp),
+                )
+
+            # Settle the first move cleanly before testing a persistent failure across
+            # both signalSyncLeaderVisual and updateData.
+            coin.SoDB.getSensorManager().processDelayQueue(0)
+            Gui.updateGui()
+            prev_end = App.Vector(vo.LeaderEnd)
+            prev_half = App.Vector(vo.LeaderHalfExtent)
+            prev_trans, prev_coords = _coin_visual_state(vo)
+            self.assertTrue(prev_trans.isEqual(App.Vector(55, 18, 0), 1e-4), operation)
+
+            # 2) Fault both signalSyncLeaderVisual and updateData so the view remains
+            #    rolled back until the scheduled retry runs after clearing the hook.
+            snapshots.clear()
+            AssemblyGui.setReviewNoteTestInjectThrowAfterCoords(2)
+            target_pos = App.Vector(72, -14, 2)
+            note.TextPosition = target_pos
+            self.assertEqual(len(snapshots), 1, operation)
+            for label, (end_s, half_s, trans_s, coords_s) in (
+                ("observer", snapshots[0]),
+                (
+                    "post-assignment",
+                    (
+                        App.Vector(vo.LeaderEnd),
+                        App.Vector(vo.LeaderHalfExtent),
+                        *_coin_visual_state(vo),
+                    ),
+                ),
+            ):
+                self.assertTrue(
+                    end_s.isEqual(prev_end, 1e-4),
+                    "{} {} LeaderEnd={} != prev={}".format(operation, label, end_s, prev_end),
+                )
+                self.assertTrue(
+                    half_s.isEqual(prev_half, 1e-4),
+                    "{} {} LeaderHalfExtent={} != prev={}".format(
+                        operation, label, half_s, prev_half
+                    ),
+                )
+                self.assertTrue(
+                    trans_s.isEqual(prev_trans, 1e-4),
+                    "{} {} Coin translation={} != prev={}".format(
+                        operation, label, trans_s, prev_trans
+                    ),
+                )
+                self.assertEqual(len(coords_s), len(prev_coords), operation)
+                for idx, (got, exp) in enumerate(zip(coords_s, prev_coords)):
+                    self.assertTrue(
+                        got.isEqual(exp, 1e-4),
+                        "{} {} Coin coord[{}]={} != prev={}".format(
+                            operation, label, idx, got, exp
+                        ),
+                    )
+
+            # Clear the hook and flush the scheduled retry; the new frame must publish cleanly.
+            AssemblyGui.resetReviewNoteTestHooks()
+            coin.SoDB.getSensorManager().processDelayQueue(0)
+            Gui.updateGui()
+
+            new_end = App.Vector(vo.LeaderEnd)
+            new_half = App.Vector(vo.LeaderHalfExtent)
+            new_trans, new_coords = _coin_visual_state(vo)
+            self.assertTrue(
+                new_trans.isEqual(target_pos, 1e-4),
+                "{} refreshed Coin translation={} != target={}".format(
+                    operation, new_trans, target_pos
+                ),
+            )
+            self.assertEqual(len(new_coords), 2, operation)
+            self.assertTrue(new_coords[0].isEqual(App.Vector(0, 0, 0), 1e-4), operation)
+            self.assertTrue(
+                new_coords[1].isEqual(new_end, 1e-4),
+                "{} refreshed Coin coord[1]={} != LeaderEnd={}".format(
+                    operation, new_coords[1], new_end
+                ),
+            )
+            self.assertFalse(new_end.isEqual(prev_end, 1e-3), operation)
+            cam = Gui.ActiveDocument.ActiveView.getCameraNode()
+            right, up = CommandReviewNote.review_note_camera_billboard_axes(cam)
+            ok, expected, dist = CommandReviewNote.review_note_leader_matches_camera_oracle(
+                target_pos, new_end, new_half, right, up
+            )
+            self.assertTrue(
+                ok,
+                "{} refreshed oracle failed dist={} expected={} got={}".format(
+                    operation, dist, expected, new_end
+                ),
+            )
+        finally:
+            App.removeDocumentObserver(obs)
+            AssemblyGui.resetReviewNoteTestHooks()
+
     def test_gui_camera_replacement_keeps_leader_tracking(self):
         import FreeCADGui as Gui
         from pivy import coin

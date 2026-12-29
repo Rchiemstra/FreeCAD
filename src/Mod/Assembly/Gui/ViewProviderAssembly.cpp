@@ -149,6 +149,7 @@ ViewProviderAssembly::~ViewProviderAssembly()
         solverRefreshSession->cancel();
     }
     connectSolverUpdate.disconnect();
+    connectActivatedVP.disconnect();
     if (selectionIsolation) {
         clearIsolate(true);
     }
@@ -387,6 +388,8 @@ void ViewProviderAssembly::unsetEdit(int mode)
         notifyDragFeedback(getObject(), true);
         unsetDragger();
         detachSelection();
+        updateTaskPanel(false);
+        connectActivatedVP.disconnect();
 
         // Check if the view is still active before trying to deactivate the assembly.
         auto activeView = getDocument()->getActiveView();
@@ -404,10 +407,6 @@ void ViewProviderAssembly::unsetEdit(int mode)
                 ASSEMBLYKEY
             );
         }
-
-        updateTaskPanel(false);
-
-        connectActivatedVP.disconnect();
 
         return;
     }

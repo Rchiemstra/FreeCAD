@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <string>
 
+#include <algorithm>
 #include <functional>
 #include <stdexcept>
 
@@ -18,7 +19,9 @@
 #include <App/Part.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
+#include <Mod/Assembly/App/AssemblyLink.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
+#include <Mod/Assembly/App/AssemblyUtils.h>
 #include <Mod/Assembly/App/BomObject.h>
 #include <Mod/Assembly/App/Groups.h>
 #include <Mod/Assembly/App/OwnerDispatchPy.h>
@@ -1618,4 +1621,219 @@ TEST_F(AssemblyObjectTest, bomSiblingGroupsOnlyTopLevelLinks)  // NOLINT
     EXPECT_EQ(bom->getText(3, 1), "X");
     EXPECT_EQ(bom->getText(4, 1), "X");
     EXPECT_EQ(bom->getText(5, 1), "");
+}
+
+TEST_F(AssemblyObjectTest, getAssemblyComponentsDeduplicatesSharedGroupMember)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* assembly = getObject();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(assembly, nullptr);
+    EXPECT_TRUE(Assembly::getAssemblyComponents(nullptr).empty());
+
+    auto* group = doc->addObject<App::DocumentObjectGroup>("PlainGroup");
+    auto* box = doc->addObject("Part::Box", "SharedBox");
+    ASSERT_NE(group, nullptr);
+    ASSERT_NE(box, nullptr);
+
+    assembly->addObject(group);
+    group->addObject(box);
+    doc->recompute();
+
+    const auto assemblyGroup = assembly->Group.getValues();
+    const auto plainGroup = group->Group.getValues();
+    ASSERT_NE(std::ranges::find(assemblyGroup, box), assemblyGroup.end())
+        << "Part::Box must be listed directly in AssemblyObject::Group";
+    ASSERT_NE(std::ranges::find(plainGroup, box), plainGroup.end())
+        << "Part::Box must also be listed in DocumentObjectGroup::Group";
+
+    const auto components = Assembly::getAssemblyComponents(assembly);
+    EXPECT_EQ(components.size(), 1u);
+    if (!components.empty()) {
+        EXPECT_EQ(components[0], box);
+    }
+    EXPECT_EQ(assembly->numberOfComponents(), 1);
+
+    EXPECT_EQ(assembly->solve(), Assembly::SolveResult::Success);
+    EXPECT_EQ(assembly->getLastDoF(), 6);
+
+    // Also verify the reverse Group order: part added directly before a second group claims it.
+    auto* secondBox = doc->addObject("Part::Box", "SecondSharedBox");
+    auto* secondGroup = doc->addObject<App::DocumentObjectGroup>("SecondGroup");
+    ASSERT_NE(secondBox, nullptr);
+    ASSERT_NE(secondGroup, nullptr);
+    assembly->addObject(secondBox);
+    assembly->addObject(secondGroup);
+    secondGroup->addObject(secondBox);
+    doc->recompute();
+
+    const auto updatedComponents = Assembly::getAssemblyComponents(assembly);
+    ASSERT_EQ(updatedComponents.size(), 2u);
+    EXPECT_EQ(updatedComponents[0], box);
+    EXPECT_EQ(updatedComponents[1], secondBox);
+    EXPECT_EQ(assembly->numberOfComponents(), 2);
+}
+
+TEST_F(AssemblyObjectTest, getAssemblyComponentsDeduplicatesNestedGroupsLinksAndSubassemblies)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* assembly = getObject();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(assembly, nullptr);
+
+    // Nested plain groups: assembly -> outerGroup -> innerGroup -> nestedBox
+    auto* outerGroup = doc->addObject<App::DocumentObjectGroup>("OuterGroup");
+    auto* innerGroup = doc->addObject<App::DocumentObjectGroup>("InnerGroup");
+    auto* nestedBox = doc->addObject("Part::Box", "NestedBox");
+    ASSERT_NE(outerGroup, nullptr);
+    ASSERT_NE(innerGroup, nullptr);
+    ASSERT_NE(nestedBox, nullptr);
+    assembly->addObject(outerGroup);
+    outerGroup->addObject(innerGroup);
+    innerGroup->addObject(nestedBox);
+
+    // Two distinct links to the same external source: one in a plain group, one direct.
+    auto* externalSource = doc->addObject("Part::Box", "ExternalSource");
+    auto* sharedLink = doc->addObject<App::Link>("SharedLink");
+    auto* directLink = doc->addObject<App::Link>("DirectLink");
+    ASSERT_NE(externalSource, nullptr);
+    ASSERT_NE(sharedLink, nullptr);
+    ASSERT_NE(directLink, nullptr);
+    sharedLink->LinkedObject.setValue(externalSource);
+    directLink->LinkedObject.setValue(externalSource);
+    outerGroup->addObject(sharedLink);
+    assembly->addObject(directLink);
+
+    // A LinkGroup (ElementCount > 0) shared between assembly->Group and outerGroup->Group.
+    auto* linkGroup = doc->addObject<App::Link>("GroupedLinkArray");
+    ASSERT_NE(linkGroup, nullptr);
+    linkGroup->LinkedObject.setValue(externalSource);
+    linkGroup->ElementCount.setValue(2);
+    linkGroup->ShowElement.setValue(true);
+    outerGroup->addObject(linkGroup);
+
+    // A sub-assembly instanced once as flexible (with its own internal plain group) and once as rigid.
+    auto* subAssembly = doc->addObject<Assembly::AssemblyObject>("SubAssembly");
+    auto* subBox = doc->addObject("Part::Box", "SubBox");
+    ASSERT_NE(subAssembly, nullptr);
+    ASSERT_NE(subBox, nullptr);
+    subAssembly->addObject(subBox);
+
+    auto* flexLink = doc->addObject<Assembly::AssemblyLink>("FlexibleSubAssembly");
+    auto* rigidLink = doc->addObject<Assembly::AssemblyLink>("RigidSubAssembly");
+    ASSERT_NE(flexLink, nullptr);
+    ASSERT_NE(rigidLink, nullptr);
+    flexLink->LinkedObject.setValue(subAssembly);
+    flexLink->Rigid.setValue(false);
+    rigidLink->LinkedObject.setValue(subAssembly);
+    rigidLink->Rigid.setValue(true);
+    outerGroup->addObject(flexLink);
+    outerGroup->addObject(rigidLink);
+
+    doc->recompute();
+
+    // Find the synchronized local component inside the flexible AssemblyLink and place it
+    // into a plain group inside the flexible AssemblyLink so both asmLink->Group and subGroup->Group
+    // reference it.
+    App::DocumentObject* flexLocalComponent = nullptr;
+    for (auto* child : flexLink->Group.getValues()) {
+        if (child && child->isDerivedFrom<App::Link>()) {
+            flexLocalComponent = child;
+            break;
+        }
+    }
+    ASSERT_NE(flexLocalComponent, nullptr);
+    auto* subGroup = doc->addObject<App::DocumentObjectGroup>("FlexInternalGroup");
+    ASSERT_NE(subGroup, nullptr);
+    flexLink->addObject(subGroup);
+    subGroup->addObject(flexLocalComponent);
+    doc->recompute();
+
+    const auto linkElements = linkGroup->ElementList.getValues();
+    ASSERT_EQ(linkElements.size(), 2u);
+
+    const auto components = Assembly::getAssemblyComponents(assembly);
+    const auto countOf = [&](const App::DocumentObject* target) {
+        return std::ranges::count(components, target);
+    };
+
+    EXPECT_EQ(components.size(), 7u);
+    EXPECT_EQ(assembly->numberOfComponents(), 7);
+    EXPECT_EQ(countOf(nestedBox), 1);
+    EXPECT_EQ(countOf(sharedLink), 1);
+    EXPECT_EQ(countOf(directLink), 1);
+    EXPECT_EQ(countOf(linkElements[0]), 1);
+    EXPECT_EQ(countOf(linkElements[1]), 1);
+    EXPECT_EQ(countOf(flexLocalComponent), 1);
+    EXPECT_EQ(countOf(rigidLink), 1);
+}
+
+TEST_F(AssemblyObjectTest, getAssemblyComponentsStopsOnGroupCycle)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* assembly = getObject();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(assembly, nullptr);
+
+    auto* groupA = doc->addObject<App::DocumentObjectGroup>("CycleGroupA");
+    auto* groupB = doc->addObject<App::DocumentObjectGroup>("CycleGroupB");
+    auto* box = doc->addObject("Part::Box", "CycleBox");
+    ASSERT_NE(groupA, nullptr);
+    ASSERT_NE(groupB, nullptr);
+    ASSERT_NE(box, nullptr);
+
+    assembly->addObject(groupA);
+    assembly->addObject(groupB);
+    groupA->addObject(box);
+    doc->recompute();
+
+    // Introduce a cyclic reference between groups plus a back-reference to the assembly itself,
+    // and ensure cleanup runs before document teardown.
+    struct ClearCycles
+    {
+        App::DocumentObjectGroup* a;
+        App::DocumentObjectGroup* b;
+        ~ClearCycles()
+        {
+            a->Group.setValues({});
+            b->Group.setValues({});
+        }
+    } clearCycles {groupA, groupB};
+
+    groupA->Group.setValues({box, groupB});
+    groupB->Group.setValues({groupA, assembly});
+
+    const auto components = Assembly::getAssemblyComponents(assembly);
+    ASSERT_EQ(components.size(), 1u);
+    EXPECT_EQ(components[0], box);
+    (void)clearCycles;
+}
+
+TEST_F(AssemblyObjectTest, syncGroundedJointsDoesNotDuplicateForSharedGroupMember)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* assembly = getObject();
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(assembly, nullptr);
+
+    auto* group = doc->addObject<App::DocumentObjectGroup>("GroundedGroup");
+    auto* box = doc->addObject("Part::Box", "GroundedSharedBox");
+    ASSERT_NE(group, nullptr);
+    ASSERT_NE(box, nullptr);
+
+    assembly->addObject(group);
+    group->addObject(box);
+    doc->recompute();
+
+    auto* placement = box->getPlacementProperty();
+    ASSERT_NE(placement, nullptr);
+    placement->setReadOnly(true);
+
+    assembly->syncGroundedJoints();
+    const auto grounded = assembly->getGroundedJoints();
+    EXPECT_EQ(grounded.size(), 1u);
+
+    placement->setReadOnly(false);
+    assembly->syncGroundedJoints();
+    EXPECT_TRUE(assembly->getGroundedJoints().empty());
 }
