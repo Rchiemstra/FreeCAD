@@ -435,10 +435,13 @@ void ViewProviderPath::onChanged(const App::Property* prop)
         }
     }
     else if (prop == &StartPosition) {
-        if (pcLineCoords->point.getNum()) {
-            const Base::Vector3d& pt = StartPosition.getValue();
-            pcLineCoords->point.set1Value(0, pt.x, pt.y, pt.z);
-            pcMarkerCoords->point.set1Value(0, pt.x, pt.y, pt.z);
+        bool vis = ViewProvider::isShow();
+        if (vis) {
+            ViewProvider::hide();
+        }
+        updateVisual(true);
+        if (vis) {
+            ViewProvider::show();
         }
     }
     else {

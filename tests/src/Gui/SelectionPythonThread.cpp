@@ -10,12 +10,17 @@
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
+#include <Gui/Control.h>
+#include <Gui/DockWindowManager.h>
+#include <Gui/Document.h>
+#include <Gui/TaskView/TaskDialog.h>
 #include <Gui/MainWindow.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SelectionObjectPy.h>
 #include <src/App/InitApplication.h>
 
 #include "MainThreadHooks.h"
+#include "QtApplicationEnvironment.h"
 
 #include <optional>
 #include <thread>
@@ -405,3 +410,73 @@ INSTANTIATE_TEST_SUITE_P(
                                      "RemoveGate", "History", "ObjectRemove"};
         return names[static_cast<int>(info.param)];
     }));
+
+namespace
+{
+class RejectSelectionGate: public Gui::SelectionGate
+{
+public:
+    bool allow(App::Document*, App::DocumentObject*, const char*) override { return false; }
+};
+
+class CountingTaskDialog: public Gui::TaskView::TaskDialog
+{
+public:
+    void activate() override { ++activations; }
+    void deactivate() override { ++deactivations; }
+    int activations = 0;
+    int deactivations = 0;
+};
+}
+
+TEST(TaskPageSelectionGateTest, preservesGateOnCurrentPageAndRemovesItOnPageSwitch)
+{
+    constexpr auto marker = "FREECAD_TASK_PAGE_GATE_CHILD";
+    if (!qEnvironmentVariableIsSet(marker)) {
+        Gui::Test::ensureGuiApplication(false);
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("TaskPageSelectionGateTest.preservesGateOnCurrentPageAndRemovesItOnPageSwitch"),
+            QString::fromLatin1(marker));
+        return;
+    }
+    Gui::Test::ensureGuiApplication();
+    if (!Gui::Control().taskPanel()) {
+        auto* manager = Gui::DockWindowManager::instance();
+        auto* tasks = manager->findRegisteredDockWindow("Std_TaskView");
+        ASSERT_NE(tasks, nullptr);
+        ASSERT_NE(manager->addDockWindow("Tasks", tasks, Qt::RightDockWidgetArea), nullptr);
+    }
+    ASSERT_NE(Gui::Control().taskPanel(), nullptr);
+    App::DocumentInitFlags flags;
+    flags.createView = true;
+    auto& app = App::GetApplication();
+    auto* first = app.newDocument("GateFirst", "testUser", flags);
+    auto* object = first->addObject("App::FeatureTest", "Object");
+    app.setActiveDocument(first);
+    auto* second = app.newDocument("GateSecond", "testUser", flags);
+    app.setActiveDocument(first);
+    auto* guiFirst = Gui::Application::Instance->getDocument(first);
+    ASSERT_NE(guiFirst, nullptr);
+    Gui::Application::Instance->setActiveDocument(guiFirst);
+    ASSERT_EQ(Gui::Application::Instance->activeDocument(), guiFirst);
+    ASSERT_NE(guiFirst->getActiveView(), nullptr);
+    Gui::Selection().clearSelection();
+    auto* gate = new RejectSelectionGate;
+    Gui::Selection().addSelectionGate(gate);
+    auto* dialog = new CountingTaskDialog;
+    Gui::Control().showDialog(dialog, first);
+    ASSERT_EQ(Gui::Control().activeDialog(first), dialog);
+    EXPECT_EQ(Gui::Selection().getSelectionGate(first), gate);
+    EXPECT_FALSE(Gui::Selection().addSelection(first->getName(), object->getNameInDocument()));
+    EXPECT_FALSE(Gui::Selection().hasSelection());
+    EXPECT_EQ(dialog->activations, 1);
+    EXPECT_EQ(dialog->deactivations, 0);
+
+    app.setActiveDocument(second);
+    EXPECT_EQ(Gui::Selection().getSelectionGate(first), nullptr);
+    EXPECT_EQ(dialog->deactivations, 1);
+    EXPECT_EQ(Gui::Control().activeDialog(second), nullptr);
+    Gui::Control().closeDialog(first);
+    app.closeDocument(second->getName());
+    app.closeDocument(first->getName());
+}

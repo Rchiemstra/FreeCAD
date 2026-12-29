@@ -74,6 +74,7 @@ add_executable(Gui_tests_run
         MainWindow.cpp
         MenuShortcuts.cpp
         MDIViewSmallArea.cpp
+        TaskViewTest.cpp
         TreeDocumentRename.cpp
         TreeWidgetDestruction.cpp
         NotificationAreaReentrancy.cpp
@@ -99,6 +100,14 @@ add_executable(Gui_tests_run
         SplashScreenThreadDispatch.cpp
         SoMouseWheelEventTest.cpp
         SwigModuleImport.cpp
+)
+
+qt_add_resources(Gui_tests_run "yaml_parameter_source"
+    PREFIX "/style-parameters-tests"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/StyleParameters"
+    FILES
+        StyleParameters/f108-malformed-resource.yaml
+        StyleParameters/f108-valid-resource.yaml
 )
 
 # Qt tests

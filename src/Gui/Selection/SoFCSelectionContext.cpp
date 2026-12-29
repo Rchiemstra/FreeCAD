@@ -35,6 +35,18 @@ using namespace Gui;
 
 /////////////////////////////////////////////////////////////////////////////
 
+SoFCSelectionContext::SoFCSelectionContext(const SoFCSelectionContext& other)
+    : highlightIndex(other.highlightIndex)
+    , selectionIndex(other.selectionIndex)
+    , selectionColor(other.selectionColor)
+    , highlightColor(other.highlightColor)
+    , counter(other.counter)
+{
+    if (counter) {
+        *counter += 1;
+    }
+}
+
 SoFCSelectionContext::~SoFCSelectionContext()
 {
     if (counter) {
@@ -110,7 +122,7 @@ int SoFCSelectionContext::merge(
     if (ret->isSelectAll()) {
         if (!status) {
             output = ret->copy();
-            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(ret);
+            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(output);
             assert(ret);
         }
         ret->selectionIndex = ctx->selectionIndex;
@@ -128,7 +140,7 @@ int SoFCSelectionContext::merge(
         if (!status) {
             status = 1;
             output = ret->copy();
-            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(ret);
+            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(output);
             assert(ret);
         }
         ret->selectionIndex.erase(idx);

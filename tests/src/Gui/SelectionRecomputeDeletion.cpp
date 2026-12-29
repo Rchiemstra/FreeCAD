@@ -23,6 +23,7 @@
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SelectionView.h>
+#include <Gui/Selection/SoFCSelectionContext.h>
 #include <src/App/InitApplication.h>
 
 #include <src/TimeScale.h>
@@ -33,7 +34,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -494,6 +497,67 @@ TEST_F(SelectionRecomputeDeletionTest, mainThreadRecomputeStillCleansSelectionBe
     checkDeletionReplay(false, false, false, false);
 }
 
+TEST(SelectionContextMergeTest, selectAllCopyIsNarrowedWithoutChangingStoredContext)
+{
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->selectAll();
+    auto input = std::make_shared<Gui::SoFCSelectionContext>();
+    input->selectionIndex = {0};
+    Gui::SoFCSelectionContextBasePtr output = stored;
+    const int status = Gui::SoFCSelectionContext::merge(0, output, input, nullptr);
+    auto result = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(output);
+    ASSERT_TRUE(result);
+    EXPECT_NE(result, stored);
+    EXPECT_EQ(result->selectionIndex, (std::set<int> {0}));
+    EXPECT_FALSE(result->isSelectAll());
+    EXPECT_EQ(stored->selectionIndex, (std::set<int> {-1}));
+    EXPECT_TRUE(stored->isSelectAll());
+    EXPECT_EQ(status, 0);
+}
+
+TEST(SelectionContextMergeTest, intersectionCopyDoesNotChangeStoredContext)
+{
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->selectionIndex = {0, 1};
+    auto input = std::make_shared<Gui::SoFCSelectionContext>();
+    input->selectionIndex = {1};
+    Gui::SoFCSelectionContextBasePtr output = stored;
+    const int status = Gui::SoFCSelectionContext::merge(0, output, input, nullptr);
+    auto result = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(output);
+    ASSERT_TRUE(result);
+    EXPECT_NE(result, stored);
+    EXPECT_EQ(result->selectionIndex, (std::set<int> {1}));
+    EXPECT_EQ(stored->selectionIndex, (std::set<int> {0, 1}));
+    EXPECT_EQ(status, 1);
+}
+
+TEST(SelectionContextCopyTest, copiesRaiseAndLowerTheSharedCounter)
+{
+    auto counter = std::make_shared<int>(1);
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->counter = counter;
+    {
+        auto copied = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(stored->copy());
+        ASSERT_TRUE(copied);
+        EXPECT_EQ(*counter, 2);
+    }
+    EXPECT_EQ(*counter, 1);
+    stored.reset();
+    EXPECT_EQ(*counter, 0);
+
+    auto exCounter = std::make_shared<int>(1);
+    auto storedEx = std::make_shared<Gui::SoFCSelectionContextEx>();
+    storedEx->counter = exCounter;
+    {
+        auto copied = std::dynamic_pointer_cast<Gui::SoFCSelectionContextEx>(storedEx->copy());
+        ASSERT_TRUE(copied);
+        EXPECT_EQ(*exCounter, 2);
+    }
+    EXPECT_EQ(*exCounter, 1);
+    storedEx.reset();
+    EXPECT_EQ(*exCounter, 0);
+}
+
 TEST_F(SelectionRecomputeDeletionTest, removingOneSubelementPreservesOtherRows)
 {
     auto* object = doc->addObject("App::FeatureTest", "Elements");
@@ -512,6 +576,37 @@ TEST_F(SelectionRecomputeDeletionTest, removingOneSubelementPreservesOtherRows)
     ASSERT_EQ(view->selectionView->count(), 1);
     Gui::Selection().rmvSelection(doc->getName(), "Elements");
     EXPECT_EQ(view->selectionView->count(), 0);
+}
+
+TEST_F(SelectionRecomputeDeletionTest, removingPrefixRespectsSubobjectBoundaries)
+{
+    auto* group = static_cast<App::DocumentObjectGroup*>(
+        doc->addObject("App::DocumentObjectGroup", "Group"));
+    group->addObject(doc->addObject("App::FeatureTest", "Body"));
+    group->addObject(doc->addObject("App::FeatureTest", "BodyX"));
+    doc->addObject("App::FeatureTest", "Other");
+    const auto* name = doc->getName();
+    auto& selection = Gui::Selection();
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "BodyX.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Other", "Edge1"));
+    selection.rmvSelection(name, "Group", "Body");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Other", "Edge1", Gui::ResolveMode::NoResolve));
+
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    selection.rmvSelection(name, "Group", "Body.");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    selection.rmvSelection(name, "Group", "BodyX.Edge1");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "BodyX.Edge1"));
+    selection.rmvSelection(name, "Group", "");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_FALSE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Other", "Edge1", Gui::ResolveMode::NoResolve));
 }
 
 TEST_F(SelectionRecomputeDeletionTest, personalSelectionSurvivesUnrelatedDeletion)

@@ -273,7 +273,8 @@ Value blend(const Tuple& args)
         return Base::Color(
             (1 - amount) * first.r + amount * second.r,
             (1 - amount) * first.g + amount * second.g,
-            (1 - amount) * first.b + amount * second.b
+            (1 - amount) * first.b + amount * second.b,
+            (1 - amount) * first.a + amount * second.a
         );
     };
 

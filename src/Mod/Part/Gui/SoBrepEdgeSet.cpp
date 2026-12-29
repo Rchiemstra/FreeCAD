@@ -58,6 +58,11 @@ SO_NODE_SOURCE(SoBrepEdgeSet)
 struct SoBrepEdgeSet::SelContext: Gui::SoFCSelectionContextEx
 {
     std::vector<int32_t> hl, sl;
+
+    Gui::SoFCSelectionContextBasePtr copy() override
+    {
+        return std::make_shared<SelContext>(*this);
+    }
 };
 
 /// Controls how B-rep overlay primitives interact with the scene depth buffer.

@@ -1547,7 +1547,7 @@ std::vector<SelectionObject> SelectionSingleton::selStackGet(
         if (index >= (int)_SelStackForward.size()) {
             return {};
         }
-        item = &_SelStackBack[_SelStackForward.size() - 1 - index];
+        item = &_SelStackForward[index];
     }
 
     std::list<_SelObj> selList;
@@ -1774,7 +1774,8 @@ void SelectionSingleton::rmvSelection(
             // otherwise, match subojects with common prefix, separated by '.'
             if (!boost::starts_with(It->SubName, temp.SubName)
                 || (It->SubName.length() != temp.SubName.length()
-                    && It->SubName[temp.SubName.length() - 1] != '.')) {
+                    && temp.SubName.back() != '.'
+                    && It->SubName[temp.SubName.length()] != '.')) {
                 continue;
             }
         }
@@ -2906,7 +2907,7 @@ PyObject* SelectionSingleton::sAddSelectionGate(PyObject* /*self*/, PyObject* ar
 
     PyErr_Clear();
     PyObject* filterPy;
-    if (PyArg_ParseTuple(args, "O!|i", SelectionFilterPy::type_object(), &filterPy, resolve)) {
+    if (PyArg_ParseTuple(args, "O!|i", SelectionFilterPy::type_object(), &filterPy, &resolve)) {
         PY_TRY
         {
             Selection().addSelectionGate(

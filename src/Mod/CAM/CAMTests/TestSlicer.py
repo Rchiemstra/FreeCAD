@@ -25,6 +25,7 @@ import pathlib
 import unittest
 
 import FreeCAD
+import Part
 import Path
 
 FIXTURE_PATH = pathlib.Path(__file__).parent / "Fixtures"
@@ -75,6 +76,72 @@ class TestSlicer(unittest.TestCase):
             self.assertEqual(len(zs), 3)
         finally:
             FreeCAD.closeDocument(doc.Name)
+
+    def _section_zs(self, sections):
+        zs = []
+        for section in sections:
+            bb = section.getShape().BoundBox
+            self.assertAlmostEqual(bb.ZMin, bb.ZMax, places=5)
+            zs.append(0.5 * (bb.ZMin + bb.ZMax))
+        return zs
+
+    def test_make_sections_deduplicates_top_boundary_heights(self):
+        """
+        Verify Area.makeSections sets hitMax so duplicate heights at or above zMax
+        emit only one top section while preserving bottom deduplication and interior heights.
+        """
+        box = Part.makeBox(10.0, 10.0, 10.0)
+        area = Path.Area()
+        area.add(box)
+        tol = area.getParams()["SectionTolerance"]
+
+        top_dup = area.makeSections(mode=0, heights=[10.0, 10.0])
+        self.assertEqual(len(top_dup), 1)
+        self.assertAlmostEqual(self._section_zs(top_dup)[0], 10.0 - tol, places=5)
+
+        top_multi = area.makeSections(mode=0, heights=[15.0, 12.0, 10.0, 10.0 - tol * 0.5])
+        self.assertEqual(len(top_multi), 1)
+        self.assertAlmostEqual(self._section_zs(top_multi)[0], 10.0 - tol, places=5)
+
+        bottom_dup = area.makeSections(mode=0, heights=[0.0, 0.0, -5.0])
+        self.assertEqual(len(bottom_dup), 1)
+        self.assertAlmostEqual(self._section_zs(bottom_dup)[0], tol, places=5)
+
+        interior = area.makeSections(mode=0, heights=[8.0, 5.0, 2.0])
+        self.assertEqual(len(interior), 3)
+        for actual, expected in zip(self._section_zs(interior), (8.0, 5.0, 2.0)):
+            self.assertAlmostEqual(actual, expected, places=5)
+
+        mixed = area.makeSections(mode=0, heights=[12.0, 10.0, 7.0, 3.0, 0.0, -2.0])
+        self.assertEqual(len(mixed), 4)
+        for actual, expected in zip(self._section_zs(mixed), (10.0 - tol, 7.0, 3.0, tol)):
+            self.assertAlmostEqual(actual, expected, places=5)
+
+    def test_make_sections_deduplicates_top_across_modes_and_projection(self):
+        """
+        Verify top-boundary deduplication across BoundBox, Workplane, and projected modes.
+        """
+        box = Part.makeBox(10.0, 10.0, 10.0)
+        area = Path.Area()
+        area.add(box)
+        tol = area.getParams()["SectionTolerance"]
+
+        boundbox_sections = area.makeSections(mode=1, heights=[-2.0, 0.0, 5.0, 10.0, 12.0])
+        self.assertEqual(len(boundbox_sections), 3)
+        for actual, expected in zip(self._section_zs(boundbox_sections), (10.0 - tol, 5.0, tol)):
+            self.assertAlmostEqual(actual, expected, places=5)
+
+        top_plane = Part.makePlane(10.0, 10.0, FreeCAD.Vector(0.0, 0.0, 10.0))
+        workplane_sections = area.makeSections(
+            mode=2, heights=[-2.0, 0.0, 5.0, 10.0, 12.0], plane=top_plane
+        )
+        self.assertEqual(len(workplane_sections), 3)
+        for actual, expected in zip(self._section_zs(workplane_sections), (10.0 - tol, 5.0, tol)):
+            self.assertAlmostEqual(actual, expected, places=5)
+
+        projected_sections = area.makeSections(mode=0, project=True, heights=[12.0, 10.0])
+        self.assertEqual(len(projected_sections), 1)
+        self.assertAlmostEqual(self._section_zs(projected_sections)[0], 10.0 - tol, places=5)
 
 
 if __name__ == "__main__":
