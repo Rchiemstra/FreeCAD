@@ -19,6 +19,7 @@
 #include <Mod/Assembly/App/AssemblyLink.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
 #include <Mod/Assembly/App/AssemblyUtils.h>
+#include <Mod/Assembly/App/BomObject.h>
 #include <Mod/Assembly/App/Groups.h>
 #include <Mod/Assembly/App/OwnerDispatchPy.h>
 #include <OndselSolver/ASMTAssembly.h>
@@ -400,6 +401,57 @@ private:
 }  // namespace Assembly
 
 using Assembly::AssemblyObjectTest;
+
+TEST_F(AssemblyObjectTest, bomMirrorObjectsAndGeneratedRows)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* plain = doc->addObject("Part::Box", "PlainBox");
+    auto* source = doc->addObject("Part::Box", "LinkedBox");
+    auto* normal = freecad_cast<App::Link*>(doc->addObject("App::Link", "NormalLink"));
+    auto* mirrored = freecad_cast<App::Link*>(doc->addObject("App::Link", "MirroredLink"));
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(normal, nullptr);
+    ASSERT_NE(mirrored, nullptr);
+    normal->setLink(-1, source);
+    mirrored->setLink(-1, source);
+    mirrored->Scale.setValue(-1.0);
+    getObject()->addObject(plain);
+    getObject()->addObject(normal);
+    getObject()->addObject(mirrored);
+
+    auto* bom = doc->addObject<Assembly::BomObject>("BOM");
+    getObject()->addObject(bom);
+    bom->columnsNames.setValues(std::vector<std::string>{"Name", "Quantity"});
+    EXPECT_FALSE(bom->isObjMirrored(plain));
+    EXPECT_FALSE(bom->isObjMirrored(normal));
+    EXPECT_TRUE(bom->isObjMirrored(mirrored));
+
+    auto* array = freecad_cast<App::Link*>(doc->addObject("App::Link", "Array"));
+    ASSERT_NE(array, nullptr);
+    array->setLink(-1, source);
+    array->ShowElement.setValue(true);
+    array->ElementCount.setValue(1);
+    doc->recompute();
+    ASSERT_EQ(array->ElementList.getSize(), 1);
+    auto* element = freecad_cast<App::LinkElement*>(array->ElementList.getValues()[0]);
+    ASSERT_NE(element, nullptr);
+    ASSERT_EQ(element->getLinkGroup(), array);
+    EXPECT_FALSE(bom->isObjMirrored(element));
+    element->Scale.setValue(-1.0);
+    EXPECT_TRUE(bom->isObjMirrored(element));
+    array->Scale.setValue(-1.0);
+    EXPECT_FALSE(bom->isObjMirrored(element));
+
+    bom->generateBOM();
+    ASSERT_EQ(bom->obj_list.size(), 3u);
+    EXPECT_EQ(bom->getText(1, 0), "PlainBox");
+    EXPECT_EQ(bom->getText(2, 0), "LinkedBox");
+    EXPECT_EQ(bom->getText(3, 0), "LinkedBox (mirrored)");
+    EXPECT_EQ(bom->getText(1, 1), "1");
+    EXPECT_EQ(bom->getText(2, 1), "1");
+    EXPECT_EQ(bom->getText(3, 1), "1");
+}
 
 TEST_F(AssemblyObjectTest, extractionBindingTranslatesPropertyListException)  // NOLINT
 {
