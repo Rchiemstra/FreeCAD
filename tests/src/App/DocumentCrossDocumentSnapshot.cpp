@@ -8,6 +8,7 @@
 #include <src/App/InitApplication.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 namespace
@@ -154,6 +155,11 @@ void operator delete[](void* pointer, std::size_t) noexcept
 
 TEST_F(DocumentCrossDocumentSnapshotTest, AllocationFailureRollsBackReservations)
 {
+    const char* preloaded = std::getenv("LD_PRELOAD");  // NOLINT(concurrency-mt-unsafe)
+    if (preloaded && std::strstr(preloaded, "vgpreload")) {
+        GTEST_SKIP() << "Valgrind replaces the allocator used to inject allocation failures";
+    }
+
     const auto identityA = *_docA->collaborationRevisions().documentIdentity();
     const auto identityB = *_docB->collaborationRevisions().documentIdentity();
 
