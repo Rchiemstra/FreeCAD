@@ -40,6 +40,7 @@
 #include <QMouseEvent>
 #include <QOpenGLContext>
 
+#include <Mod/CAM/PathGlobal.h>
 #include <Mod/Part/App/TopoShape.h>
 
 class SoCamera;
@@ -64,7 +65,7 @@ class Dummy3DViewer;
 struct SimShape
 {
 public:
-    float maxDimension() const;
+    CAMSimulatorExport float maxDimension() const;
 
 public:
     std::vector<Vertex> verts;
