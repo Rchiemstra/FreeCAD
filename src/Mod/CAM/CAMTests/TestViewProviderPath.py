@@ -111,6 +111,40 @@ class TestViewProviderPath(unittest.TestCase):
         for a, e in zip(actual, expected):
             self.assertAlmostEqual(a, e, places=places)
 
+    def test_hide_first_rapid_finds_first_feed_move(self):
+        prefs = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/CAM")
+        had_preference = any(
+            item[1] == "HideFirstRapid" for item in prefs.GetContents() or []
+        )
+        previous = prefs.GetBool("HideFirstRapid", False)
+        prefs.SetBool("HideFirstRapid", True)
+        try:
+            cases = [
+                (["G21", "G0 X0", "G1 X10"], 2),
+                (["G21", "G0 X0"], 0),
+                (["G0 X0", "G90", "G1 X10"], 2),
+                (["G0 X0", "G90", "G0 X5"], 0),
+                (["(setup comment)", "G00 X0", "G01 X10"], 2),
+            ]
+            feed_commands = (
+                "G1", "G01", "G2", "G02", "G3", "G03", "G73", "G74", "G81",
+                "G82", "G83", "G84", "G85", "G86", "G89", "G38.2", "G38.3",
+                "G38.4", "G38.5",
+            )
+            cases.extend(
+                (["G0 X0", "G90", f"{name} X10 I5"], 2) for name in feed_commands
+            )
+            for index, (commands, expected) in enumerate(cases):
+                with self.subTest(commands=commands):
+                    feature = self.doc.addObject("Path::Feature", f"FeedCase{index}")
+                    feature.Path = Path.Path([Path.Command(command) for command in commands])
+                    self.assertEqual(feature.ViewObject.StartIndex, expected)
+        finally:
+            if had_preference:
+                prefs.SetBool("HideFirstRapid", previous)
+            else:
+                prefs.RemBool("HideFirstRapid")
+
     def test_start_position_rebuilds_vertices_markers_and_bbox(self):
         feat = self.doc.addObject("Path::Feature", "Toolpath")
         vobj = feat.ViewObject
