@@ -942,7 +942,7 @@ void TaskView::setShownTaskInfo(TaskIndex index)
     setCurrentIndex(index);
 
     if (isIndexValid(initIndex)) {
-        if (auto dialog = taskInfos[initIndex].ActiveDialog) {
+        if (auto dialog = taskInfos[initIndex].ActiveDialog; dialog && initIndex != index) {
             Gui::Selection().rmvSelectionGate();
             dialog->deactivate();
         }
