@@ -257,39 +257,40 @@ YamlParameterSource::YamlParameterSource(const std::string& filePath, const Meta
     changeFilePath(filePath);
 }
 
-void YamlParameterSource::changeFilePath(const std::string& path)
-{
-    this->filePath = path;
-    reload();
-}
-
-void YamlParameterSource::reload()
+void YamlParameterSource::changeFilePath(const std::string& filePath)
 {
     QFile file(QString::fromStdString(filePath));
 
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         FC_TRACE("StyleParameters: Unable to open file " << filePath);
+        this->filePath = filePath;
+        parameters.clear();
         return;
-    }
-
-    if (filePath.starts_with(":/")) {
-        this->metadata.options |= ReadOnly;
     }
 
     QTextStream in(&file);
     std::string content = in.readAll().toStdString();
 
     YAML::Node root = YAML::Load(content);
-    parameters.clear();
+    std::map<std::string, Parameter> loaded;
     for (auto it = root.begin(); it != root.end(); ++it) {
         const auto key = it->first.as<std::string>();
         const auto value = yamlNodeToExpression(it->second);
 
-        parameters[key] = Parameter {
-            .name = key,
-            .value = value,
-        };
+        auto& parameter = loaded[key];
+        parameter.name = key;
+        parameter.value = value;
     }
+    this->filePath = filePath;
+    parameters.swap(loaded);
+    if (filePath.starts_with(":/")) {
+        this->metadata.options |= ReadOnly;
+    }
+}
+
+void YamlParameterSource::reload()
+{
+    changeFilePath(filePath);
 }
 
 std::list<Parameter> YamlParameterSource::all() const

@@ -101,6 +101,14 @@ add_executable(Gui_tests_run
         SwigModuleImport.cpp
 )
 
+qt_add_resources(Gui_tests_run "yaml_parameter_source"
+    PREFIX "/style-parameters-tests"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/StyleParameters"
+    FILES
+        StyleParameters/f108-malformed-resource.yaml
+        StyleParameters/f108-valid-resource.yaml
+)
+
 # Qt tests
 setup_qt_test(ObjectSelection)
 setup_qt_test(TranslatorLocale)
