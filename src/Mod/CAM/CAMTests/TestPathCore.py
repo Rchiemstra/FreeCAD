@@ -29,6 +29,15 @@ from CAMTests.PathTestUtils import PathTestBase
 
 
 class TestPathCore(PathTestBase):
+    def test_g20_arc_center(self):
+        path = Path.Path()
+        path.setFromGCode("G20\nG2 X1 Y1 I0 J0 K1 S1200\n")
+        arc = next(command for command in path.Commands if command.Name == "G2")
+        self.assertEqual(
+            arc.Parameters,
+            {"X": 25.4, "Y": 25.4, "I": 0.0, "J": 0.0, "K": 25.4, "S": 1200.0},
+        )
+
     def test_path_from_shape_uses_linked_shape(self):
         import Part
 

@@ -17,6 +17,7 @@ _EXCLUDE_MODULES = {
     "TestPathToolBitListWidget",
     "TestPathToolBitPropertyEditorWidget",
     "TestPathToolDocumentObjectEditorWidget",
+    "TestViewProviderPath",
 }
 
 _EXCLUDE_MEMBERS = {}

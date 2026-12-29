@@ -434,15 +434,13 @@ void ViewProviderPath::onChanged(const App::Property* prop)
     else if (prop == &StartPosition) {
         // the path is walked again from the new start: a move missing X, Y or Z takes it from
         // the start, so more than the first point can change
-        if (pcLineCoords->point.getNum()) {
-            bool vis = isShow();
-            if (vis) {
-                hide();
-            }
-            updateVisual(true);
-            if (vis) {
-                show();
-            }
+        bool vis = ViewProvider::isShow();
+        if (vis) {
+            ViewProvider::hide();
+        }
+        updateVisual(true);
+        if (vis) {
+            ViewProvider::show();
         }
     }
     else {

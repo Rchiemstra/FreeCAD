@@ -700,6 +700,7 @@ SET(Tests_SRCS
     CAMTests/TestPathToolBitPropertyEditorWidget.py
     CAMTests/TestPathToolDocObject.py
     CAMTests/TestPathToolDocumentObjectEditorWidget.py
+    CAMTests/TestViewProviderPath.py
     CAMTests/TestPathToolShapeClasses.py
     CAMTests/TestPathToolShapeDoc.py
     CAMTests/TestPathToolShapeIcon.py
