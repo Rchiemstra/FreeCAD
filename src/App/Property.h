@@ -167,7 +167,7 @@ public:
     static void destroy(Property* p);
 
     /**
-     * @brief Delete the properties that destroy() has queued on this thread.
+     * @brief Delete the properties queued by destroy() on this or an ended thread.
      *
      * Without this call they stay alive until the next change of any property
      * on this thread. It does nothing while such a change is being handled.

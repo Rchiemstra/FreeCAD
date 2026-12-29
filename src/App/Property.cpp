@@ -21,8 +21,10 @@
 
 #include <cassert>
 #include <array>
+#include <mutex>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include <atomic>
 #include <Base/Tools.h>
@@ -326,7 +328,37 @@ namespace
 // removes the property. Sharing this state between document lanes lets one
 // lane drain and delete a property that another lane still has on its call
 // stack. Keep the queue and the active-callback depth with their owner thread.
-thread_local std::vector<Property*> removedProperties;
+//
+// A thread can end while its queue still holds properties. Destroying them there
+// could wait for the Python lock during thread exit, so they are handed over and
+// the next document close destroys them.
+struct EndedThreadProperties
+{
+    std::mutex mutex;
+    std::vector<Property*> properties;
+};
+
+EndedThreadProperties& endedThreadProperties()
+{
+    // Never destroyed, because a thread may end after the static objects are gone.
+    static auto* instance = new EndedThreadProperties;
+    return *instance;
+}
+
+struct RemovedPropertyQueue: std::vector<Property*>
+{
+    ~RemovedPropertyQueue()
+    {
+        if (empty()) {
+            return;
+        }
+        auto& ended = endedThreadProperties();
+        const std::lock_guard<std::mutex> lock(ended.mutex);
+        ended.properties.insert(ended.properties.end(), begin(), end());
+    }
+};
+
+thread_local RemovedPropertyQueue removedProperties;
 thread_local int propertyCleanerDepth = 0;
 }  // namespace
 
@@ -398,6 +430,19 @@ void Property::destroy(Property* p)
 void Property::deleteDestroyed()
 {
     PropertyCleaner guard(nullptr);
+    if (propertyCleanerDepth > 1) {
+        // A property callback is still active on this thread.
+        return;
+    }
+
+    auto& ended = endedThreadProperties();
+    const std::lock_guard<std::mutex> lock(ended.mutex);
+    removedProperties.insert(
+        removedProperties.end(),
+        ended.properties.begin(),
+        ended.properties.end()
+    );
+    ended.properties.clear();
 }
 
 bool Property::enableNotify(bool enable)
