@@ -22,6 +22,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <memory>
 #include <optional>
 
 #include <BRep_Builder.hxx>
@@ -2738,15 +2739,18 @@ private:
         }
 
         try {
-            TopoDS_Shape* shape = new TopoDS_Shape();
-            (*shape) = static_cast<TopoShapePy*>(pcObj)->getTopoShapePtr()->getShape();
+            auto shape = std::make_unique<TopoDS_Shape>(
+                static_cast<TopoShapePy*>(pcObj)->getTopoShapePtr()->getShape()
+            );
             PyObject* proxy = nullptr;
             proxy = Base::Interpreter().createSWIGPointerObj(
                 pythonOccTopoDSModule(),
                 "TopoDS_Shape *",
-                static_cast<void*>(shape),
+                static_cast<void*>(shape.get()),
                 1
             );
+            // The proxy owns the shape now.
+            shape.release();
             return Py::asObject(proxy);
         }
         catch (const Base::Exception& e) {
@@ -2762,7 +2766,7 @@ private:
 
         void* ptr;
         try {
-            TopoShape* shape = new TopoShape();
+            auto shape = std::make_unique<TopoShape>();
             Base::Interpreter().convertSWIGPointerObj(
                 pythonOccTopoDSModule(), "TopoDS_Shape *", proxy, &ptr, 0
             );
@@ -2771,7 +2775,7 @@ private:
             }
             TopoDS_Shape* s = static_cast<TopoDS_Shape*>(ptr);
             shape->setShape(*s);
-            return Py::asObject(new TopoShapePy(shape));
+            return Py::asObject(new TopoShapePy(shape.release()));
         }
         catch (const Base::Exception& e) {
             throw Py::Exception(PartExceptionOCCError, e.what());

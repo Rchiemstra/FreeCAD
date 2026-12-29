@@ -246,6 +246,9 @@ class PartGeometryConstructorErrors(unittest.TestCase):
             lambda: Part.Parabola(point, origin, origin),
             lambda: Part.Parabola(origin, origin, App.Vector(0, 0, 1)),
             lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(0, 0), v2(2, 0)),
+            lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(1, 0)),
             lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
             lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
         ):
@@ -268,6 +271,9 @@ class PartGeometryConstructorErrors(unittest.TestCase):
                     lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
                     lambda: Part.Parabola(point, origin, origin),
                     lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(0, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(1, 0)),
                     lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
                     lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
                 ):

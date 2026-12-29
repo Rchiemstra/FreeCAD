@@ -745,7 +745,7 @@ void MaterialsEditor::addExpanded(QTreeView* tree,
 void MaterialsEditor::createPhysicalTree()
 {
     auto tree = ui->treePhysicalProperties;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(tree);
     tree->setModel(model);
 
     QStringList headers;
@@ -777,7 +777,7 @@ void MaterialsEditor::createPreviews()
 void MaterialsEditor::createAppearanceTree()
 {
     auto tree = ui->treeAppearance;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(tree);
     tree->setModel(model);
 
     QStringList headers;
@@ -912,7 +912,7 @@ void MaterialsEditor::fillMaterialTree()
 void MaterialsEditor::createMaterialTree()
 {
     auto tree = ui->treeMaterials;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(tree);
     tree->setModel(model);
 
     tree->setHeaderHidden(true);

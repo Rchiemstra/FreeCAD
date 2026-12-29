@@ -347,6 +347,8 @@ struct ExpectedMutatorInventory
 constexpr std::array reviewedDelegations {
     // Retirement queues an already removed property; schema removal owns the receipt.
     ReviewedDelegation {"Property.cpp:PropertyCleaner::add", "removedProperties.push_back(prop)", 1},
+    // Only deletes properties that were removed before; it changes no property value.
+    ReviewedDelegation {"Property.cpp:Property::deleteDestroyed", "PropertyCleaner guard(nullptr)", 1},
     ReviewedDelegation {"Property.cpp:Property::setContainer", "this->father = father", 1},
     ReviewedDelegation {"Property.cpp:Property::setPathValue", "path.setValue", 1},
     ReviewedDelegation {"Property.cpp:Property::setReadOnly", "setStatus(", 1},
@@ -602,7 +604,7 @@ constexpr std::array reviewedHeaderDelegations {
 };
 
 constexpr std::array expectedSourceMutators {
-    ExpectedMutatorInventory {"Property.cpp", "collection", 1},
+    ExpectedMutatorInventory {"Property.cpp", "collection", 2},
     ExpectedMutatorInventory {"Property.cpp", "setter", 5},
     ExpectedMutatorInventory {"Property.cpp", "purge", 1},
     ExpectedMutatorInventory {"Property.cpp", "touch", 1},
@@ -7386,7 +7388,9 @@ TEST_F(DocumentCollaborationBoundaryTest, newDocumentTemporarySkipsClosedPreviou
             if (created.getName() != temporaryName) {
                 return;
             }
-#if defined(__GLIBC__)
+            // AddressSanitizer replaces the allocator: mallopt() does nothing there,
+            // and it already reports every use of released memory itself.
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
             ASSERT_NE(mallopt(M_PERTURB, 165), 0);
 #endif
             priorClosed = application.closeDocument(priorName.c_str());

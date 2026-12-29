@@ -395,6 +395,11 @@ void Property::destroy(Property* p)
     }
 }
 
+void Property::deleteDestroyed()
+{
+    PropertyCleaner guard(nullptr);
+}
+
 bool Property::enableNotify(bool enable)
 {
     bool isNotify = isNotifyEnabled();

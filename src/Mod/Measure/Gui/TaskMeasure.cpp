@@ -143,7 +143,7 @@ TaskMeasure::TaskMeasure()
     mAutoSave = preferences->GetBool(taskMeasureAutoSaveSettingsName, false);
     mGreedySelection = preferences->GetBool(taskMeasureGreedySelection, false);
 
-    autoSaveAction = new QAction(tr("Auto Save"));
+    autoSaveAction = new QAction(tr("Auto Save"), this);
     autoSaveAction->setCheckable(true);
     autoSaveAction->setChecked(mAutoSave);
     autoSaveAction->setToolTip(
@@ -152,7 +152,7 @@ TaskMeasure::TaskMeasure()
     );
     connect(autoSaveAction, &QAction::triggered, this, &TaskMeasure::autoSaveChanged);
 
-    newMeasurementBehaviourAction = new QAction(tr("Additive Selection"));
+    newMeasurementBehaviourAction = new QAction(tr("Additive Selection"), this);
     newMeasurementBehaviourAction->setCheckable(true);
     newMeasurementBehaviourAction->setChecked(mGreedySelection);
     newMeasurementBehaviourAction->setToolTip(

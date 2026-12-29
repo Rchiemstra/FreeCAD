@@ -61,6 +61,10 @@
 #include <GCE2d_MakeParabola.hxx>
 #include <GCE2d_MakeSegment.hxx>
 #include <Precision.hxx>
+#include <Standard_Real.hxx>
+
+#include <algorithm>
+#include <cmath>
 
 
 #include <Base/Exception.h>
@@ -309,6 +313,28 @@ bool hasFiniteEndpoints(const Handle(Geom2d_Curve) & curve)
     return false;
 }
 }  // namespace
+
+bool Part::isCircleThroughPoints(
+    const Base::Vector2d& point1,
+    const Base::Vector2d& point2,
+    const Base::Vector2d& point3
+)
+{
+    const Base::Vector2d side1 = point2 - point1;
+    const Base::Vector2d side2 = point3 - point2;
+    const Base::Vector2d side3 = point3 - point1;
+    const double length1 = side1.Length();
+    const double length2 = side2.Length();
+    const double length3 = side3.Length();
+    if (std::min({length1, length2, length3}) <= RealEpsilon()) {
+        return false;
+    }
+
+    // The smallest sine of the three corners. OCCT gives up at about 1.5 * RealEpsilon().
+    const double cross = std::abs(side1.x * side3.y - side1.y * side3.x);
+    const double product = std::max({length1 * length2, length2 * length3, length1 * length3});
+    return cross > 10.0 * RealEpsilon() * product;
+}
 
 double Part::closestParameterOnCurve(const Handle(Geom2d_Curve) & curve, const Base::Vector2d& point)
 {

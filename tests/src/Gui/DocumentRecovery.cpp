@@ -29,6 +29,7 @@
 #include <App/RecoverySnapshot.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Sequencer.h>
 #include <App/MutationClassification.h>
 #include <Gui/DocumentExecutionIngress.h>
 #include <Gui/Application.h>
@@ -2706,8 +2707,14 @@ TEST_F(RecoveryGuiTest, RestoreWithoutGuiDocumentRetriesRefusedViewFit)
     QApplication::processEvents();
 
     App::DocumentInitFlags openFlags;
-    auto* restored = App::GetApplication().openDocument(
-        targetPath.toUtf8().constData(), openFlags);
+    App::Document* restored = nullptr;
+    {
+        // On a slow computer the progress bar handles events between the steps of
+        // openDocument, and then the view is fitted before the lane is busy. The steps
+        // inside an enclosing operation do not handle events.
+        Base::SequencerLauncher enclosing("Open the restore fit document", 1);
+        restored = App::GetApplication().openDocument(targetPath.toUtf8().constData(), openFlags);
+    }
     ASSERT_NE(restored, nullptr);
     const std::string restoredName = restored->getName();
     const auto closeRestored = qScopeGuard([&] {

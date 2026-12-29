@@ -166,6 +166,14 @@ public:
      */
     static void destroy(Property* p);
 
+    /**
+     * @brief Delete the properties that destroy() has queued on this thread.
+     *
+     * Without this call they stay alive until the next change of any property
+     * on this thread. It does nothing while such a change is being handled.
+     */
+    static void deleteDestroyed();
+
     unsigned int getMemSize() const override
     {
         // you have to implement this method in all property classes!

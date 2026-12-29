@@ -322,7 +322,7 @@ void MaterialSave::setLibraries()
 void MaterialSave::createModelTree()
 {
     auto tree = ui->treeMaterials;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(tree);
     tree->setModel(model);
     tree->setHeaderHidden(true);
 }

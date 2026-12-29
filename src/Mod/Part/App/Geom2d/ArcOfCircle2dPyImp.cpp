@@ -100,6 +100,10 @@ int ArcOfCircle2dPy::PyInit(PyObject* args, PyObject* /*kwds*/)
         Base::Vector2d v2 = Py::toVector2d(pV2);
         Base::Vector2d v3 = Py::toVector2d(pV3);
 
+        if (!Part::isCircleThroughPoints(v1, v2, v3)) {
+            PyErr_SetString(PartExceptionOCCError, gce_ErrorStatusText(gce_ColinearPoints));
+            return -1;
+        }
         GCE2d_MakeArcOfCircle arc(gp_Pnt2d(v1.x, v1.y), gp_Pnt2d(v2.x, v2.y), gp_Pnt2d(v3.x, v3.y));
         if (!arc.IsDone()) {
             PyErr_SetString(PartExceptionOCCError, gce_ErrorStatusText(arc.Status()));

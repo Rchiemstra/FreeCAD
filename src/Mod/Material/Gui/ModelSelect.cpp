@@ -310,7 +310,7 @@ void ModelSelect::addFavorites(QStandardItem* parent)
 void ModelSelect::createModelTree()
 {
     auto tree = ui->treeModels;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(tree);
     tree->setModel(model);
     tree->setHeaderHidden(true);
 
@@ -377,7 +377,7 @@ void ModelSelect::setColumnWidths(QTableView* table)
 void ModelSelect::createModelProperties()
 {
     auto table = ui->tableProperties;
-    auto model = new QStandardItemModel();
+    auto model = new QStandardItemModel(table);
     table->setModel(model);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
 

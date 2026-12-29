@@ -1288,7 +1288,11 @@ int GroupCommand::addCommand(Command* cmd, bool reg)
 {
     cmds.emplace_back(cmd, cmds.size());
     if (cmd && reg) {
-        Application::Instance->commandManager().addCommand(cmd);
+        // When the name is already taken, the manager keeps the first command and deletes this one.
+        const std::string name = cmd->getName();
+        auto& commandManager = Application::Instance->commandManager();
+        commandManager.addCommand(cmd);
+        cmds.back().first = commandManager.getCommandByName(name.c_str());
     }
     return (int)cmds.size() - 1;
 }
@@ -2180,6 +2184,10 @@ void CommandManager::addCommand(Command* pCom)
     if (cmd) {
         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
             FC_ERR("duplicate command " << pCom->getName());
+        }
+        // The manager owns every command it is given, also the ones it refuses.
+        if (cmd != pCom) {
+            delete pCom;
         }
         return;
     }

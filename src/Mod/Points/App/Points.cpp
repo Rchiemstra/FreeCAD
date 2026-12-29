@@ -22,7 +22,6 @@
  *                                                                         *
  ***************************************************************************/
 
-#include <QtConcurrentMap>
 #include <boost/math/special_functions/fpclassify.hpp>
 #include <cmath>
 #include <iostream>
@@ -93,7 +92,9 @@ void PointKernel::transformGeometry(const Base::Matrix4D& rclMat)
         value = rclMat * value;
     });
 #else
-    QtConcurrent::blockingMap(kernel, [rclMat](value_type& value) { rclMat.multVec(value, value); });
+    for (value_type& value : kernel) {
+        rclMat.multVec(value, value);
+    }
 #endif
 }
 
@@ -106,7 +107,9 @@ void PointKernel::moveGeometry(const Base::Vector3d& vec)
         value += offset;
     });
 #else
-    QtConcurrent::blockingMap(kernel, [offset](value_type& value) { value += offset; });
+    for (value_type& value : kernel) {
+        value += offset;
+    }
 #endif
 }
 

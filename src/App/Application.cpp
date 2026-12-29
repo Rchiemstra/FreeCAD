@@ -1169,6 +1169,9 @@ void Application::finalizePreparedDocumentClose(
     // Keep collaboration admission sealed until Document and its service have
     // actually been destroyed.
     delDoc.reset();
+    // A removed dynamic property waits for the next property change. There may
+    // be none after the last document has been closed.
+    runIrrevocableCloseStep("removed property deletion", [] { Property::deleteDestroyed(); });
     runIrrevocableCloseStep("collaboration service unregister", [&] {
         unregisterCollaborationServiceLifetime(collaborationService);
     });

@@ -55,6 +55,14 @@ PartExport double closestParameterOnCurve(
     const Base::Vector2d& point
 );
 
+/// Returns false if two of the points are equal or if all three lie on one line. OCCT does
+/// not report a status for such points, so ask here before a circle or an arc is made.
+PartExport bool isCircleThroughPoints(
+    const Base::Vector2d& point1,
+    const Base::Vector2d& point2,
+    const Base::Vector2d& point3
+);
+
 class PartExport Geometry2d: public Base::Persistence
 {
     TYPESYSTEM_HEADER_WITH_OVERRIDE();

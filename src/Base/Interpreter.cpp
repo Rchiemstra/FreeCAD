@@ -865,7 +865,11 @@ InterpreterSingleton::InterpreterSingleton()
     this->_global = nullptr;
 }
 
-InterpreterSingleton::~InterpreterSingleton() = default;
+InterpreterSingleton::~InterpreterSingleton()
+{
+    // A host that never calls finalize() still owns its added modules here.
+    cleanupModules();
+}
 
 
 std::string InterpreterSingleton::runString(const char* sCmd)
