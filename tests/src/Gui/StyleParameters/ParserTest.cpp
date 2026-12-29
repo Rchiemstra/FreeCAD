@@ -197,6 +197,67 @@ TEST_F(ParserTest, ParseArithmeticOperations)
         auto result = evaluate("10px / 2");
         EXPECT_THAT(result, IsNumeric(5.0, "px"));
     }
+
+    {
+        auto result = evaluate("10px / 2px");
+        EXPECT_THAT(result, IsNumeric(5.0, ""));
+    }
+}
+
+TEST_F(ParserTest, DivideSameUnitReturnsDimensionless)
+{
+    {
+        const Numeric result = Numeric {10.0, "px"} / Numeric {2.0, "px"};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    {
+        const Numeric result = Numeric {9.0, "em"} / Numeric {3.0, "em"};
+        EXPECT_DOUBLE_EQ(result.value, 3.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    {
+        const Numeric result = Numeric {10.0, "px"} / Numeric {2.0, ""};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "px");
+    }
+
+    {
+        const Numeric result = Numeric {10.0, ""} / Numeric {2.0, ""};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    EXPECT_THROW(
+        { static_cast<void>(Numeric {10.0, "px"} / Numeric {2.0, "em"}); },
+        Base::RuntimeError
+    );
+    EXPECT_THROW(
+        { static_cast<void>(Numeric {10.0, "px"} / Numeric {0.0, "px"}); },
+        Base::RuntimeError
+    );
+
+    {
+        auto result = evaluate("@TestParam / 2px");
+        EXPECT_THAT(result, IsNumeric(5.0, ""));
+        EXPECT_EQ(result.toString(), "5");
+    }
+
+    {
+        auto result = evaluate("@TestParam / 2");
+        EXPECT_THAT(result, IsNumeric(5.0, "px"));
+    }
+
+    {
+        auto result = evaluate("(10px, 20px) / 2px");
+        ASSERT_TRUE(result.holds<Tuple>());
+        const auto& tuple = result.get<Tuple>();
+        ASSERT_EQ(tuple.size(), 2);
+        EXPECT_THAT(tuple, HasNumericElement(0, 5.0, ""));
+        EXPECT_THAT(tuple, HasNumericElement(1, 10.0, ""));
+    }
 }
 
 // Test complex expressions
@@ -1812,6 +1873,33 @@ TEST_F(ParserTest, DarkenGradient)
     EXPECT_DOUBLE_EQ(gradient.cx(), 0.5);
     EXPECT_DOUBLE_EQ(gradient.cy(), 0.5);
     EXPECT_DOUBLE_EQ(gradient.radius(), 0.5);
+}
+
+TEST_F(ParserTest, BlendInterpolatesAlpha)
+{
+    auto result = evaluate("blend(rgba(255, 0, 0, 128), rgba(0, 0, 0, 0), 50)");
+    ASSERT_TRUE(result.holds<Base::Color>());
+    EXPECT_FLOAT_EQ(result.get<Base::Color>().r, 0.5F);
+    EXPECT_NEAR(result.get<Base::Color>().a, 128.0 / 510.0, 1e-6);
+
+    auto opaque = evaluate("blend(#ff0000, #000000, 50)");
+    ASSERT_TRUE(opaque.holds<Base::Color>());
+    EXPECT_FLOAT_EQ(opaque.get<Base::Color>().a, 1.0F);
+}
+
+TEST_F(ParserTest, BlendGradientInterpolatesAlphaInBothDirections)
+{
+    for (const auto* expression : {
+             "blend(linear_gradient(rgba(255, 0, 0, 128), rgba(0, 0, 255, 255)), rgba(0, 0, 0, 0), 50)",
+             "blend(rgba(0, 0, 0, 0), linear_gradient(rgba(255, 0, 0, 128), rgba(0, 0, 255, 255)), 50)"}) {
+        auto result = evaluate(expression);
+        ASSERT_TRUE(result.holds<Tuple>());
+        LinearGradient gradient(result.get<Tuple>());
+        auto stops = gradient.colorStops();
+        ASSERT_EQ(stops.size(), 2);
+        EXPECT_NEAR(stops[0].color.a, 128.0 / 510.0, 1e-6);
+        EXPECT_FLOAT_EQ(stops[1].color.a, 0.5F);
+    }
 }
 
 TEST_F(ParserTest, BlendGradientWithColor)
