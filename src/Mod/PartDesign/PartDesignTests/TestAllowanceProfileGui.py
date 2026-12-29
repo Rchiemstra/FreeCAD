@@ -102,16 +102,24 @@ class TestAllowanceProfileGui(unittest.TestCase):
         recompute_document(self.doc)
         self.assertAlmostEqual(p.Shape.Edges[0].Curve.Radius, 4.9)
 
+    def bindAllowance(self, profile):
+        # The input field treats arithmetic without references as a plain value, so
+        # only an expression that refers to another property stays an expression.
+        source = self.doc.addObject("App::VarSet", "Source")
+        source.addProperty("App::PropertyLength", "Clearance")
+        source.Clearance = "0.2 mm"
+        profile.setExpression("Allowance", "Source.Clearance")
+        recompute_document(self.doc)
+
     def testEditPreservesExpression(self):
         p, panel = self.create()
         self.assertTrue(panel.accept())
         recompute_document(self.doc)
-        p.setExpression("Allowance", "0.2 mm")
-        recompute_document(self.doc)
+        self.bindAllowance(p)
         Gui.activeDocument().setEdit(p.Name)
         self.assertTrue(p.ViewObject.Proxy.panel.accept())
         recompute_document(self.doc)
-        self.assertEqual(dict(p.ExpressionEngine)["Allowance"], "0.2 mm")
+        self.assertEqual(dict(p.ExpressionEngine)["Allowance"], "Source.Clearance")
         self.assertAlmostEqual(p.Shape.Edges[0].Curve.Radius, 5.2)
 
     def testIncompleteInputKeepsTaskOpen(self):
@@ -131,8 +139,7 @@ class TestAllowanceProfileGui(unittest.TestCase):
         p, panel = self.create()
         self.assertTrue(panel.accept())
         recompute_document(self.doc)
-        p.setExpression("Allowance", "0.2 mm")
-        recompute_document(self.doc)
+        self.bindAllowance(p)
         Gui.activeDocument().setEdit(p.Name)
         panel = p.ViewObject.Proxy.panel
         transaction_pending = self.doc.HasPendingTransaction
@@ -141,8 +148,8 @@ class TestAllowanceProfileGui(unittest.TestCase):
         self.assertIsNotNone(Gui.Control.activeDialog())
         self.assertEqual(self.doc.HasPendingTransaction, transaction_pending)
         self.assertTrue(panel.error.text())
-        self.assertEqual(dict(p.ExpressionEngine)["Allowance"], "0.2 mm")
-        panel.input.setText("0.3 mm + 0.1 mm")
+        self.assertEqual(dict(p.ExpressionEngine)["Allowance"], "Source.Clearance")
+        panel.input.setText("Source.Clearance + 0.2 mm")
         current_expression = dict(p.ExpressionEngine)["Allowance"]
         self.assertTrue(panel.accept())
         recompute_document(self.doc)

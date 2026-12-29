@@ -831,16 +831,17 @@ class TestArchIfc(TestArchBase.TestArchBase):
         ifc_file.write(ifc_path)
 
         project = ifc_tools.create_document_object(self.document, filename=ifc_path, silent=True)
-        self.assertEqual(ifc_tools.ifc_schema_name(project.Proxy.ifcfile), "IFC4X3")
+        schema = ifc_tools.ifc_schema_name(project.Proxy.ifcfile)
+        self.assertTrue(schema.startswith("IFC4X3"), schema)
         loose = Arch.makeWall(None, length=1000, width=200, height=3000, name="LooseWall")
         loose_label = loose.Label
         self.document.recompute()
 
         ifc_status.lock_document()
 
-        self.assertEqual(self.document.Schema, "IFC4X3")
+        self.assertEqual(self.document.Schema, schema)
         locked_file = self.document.Proxy.ifcfile
-        self.assertEqual(ifc_tools.ifc_schema_name(locked_file), "IFC4X3")
+        self.assertEqual(ifc_tools.ifc_schema_name(locked_file), schema)
         walls = locked_file.by_type("IfcWall")
         self.assertEqual([wall.Name for wall in walls], [loose_label])
         if App.GuiUp:

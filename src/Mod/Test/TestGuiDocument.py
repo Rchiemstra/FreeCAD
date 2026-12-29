@@ -711,7 +711,11 @@ class TestGuiDocument(unittest.TestCase):
         index = sizeIndexes()[0]
         for size in sizes[1:]:
             with self.subTest(size=size):
-                self.assertTrue(model.setData(index, size, role))
+                # The editor refuses a new value while the document finishes the last one.
+                self.assertTrue(
+                    self._processEventsUntil(lambda: model.setData(index, size, role))
+                )
+                self._processEventsUntil(lambda: obj.Size == size)
                 self.assertEqual(obj.Size, size)
 
     def _waitForCameraFit(self, view, timeout=3.0):

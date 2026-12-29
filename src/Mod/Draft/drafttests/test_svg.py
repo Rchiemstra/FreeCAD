@@ -157,17 +157,27 @@ class DraftSVGProjectionRegression(test_base.DraftTestCaseDoc):
                     match = re.search(
                         r"M\s+([-+0-9.eE]+)\s+([-+0-9.eE]+).*?"
                         r"A\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)"
-                        r"\s+[01]\s+[01]\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)",
+                        r"\s+[01]\s+([01])\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)",
                         svg,
                     )
                     self.assertIsNotNone(match, svg)
                     start = svgshapes.get_proj(obj.Shape.Vertexes[0].Point, plane)
                     end = svgshapes.get_proj(obj.Shape.Vertexes[-1].Point, plane)
+                    path_start = App.Vector(float(match.group(1)), float(match.group(2)), 0)
+                    path_end = App.Vector(float(match.group(7)), float(match.group(8)), 0)
+                    # Part.sortEdges may turn a reversed edge around, so the path can run
+                    # either way. Its sweep flag has to fit the direction it was given.
+                    if path_start.distanceToPoint(App.Vector(start.x, start.y, 0)) > 1e-5:
+                        start, end = end, start
                     for actual, expected in zip(
-                        (match.group(1), match.group(2), match.group(6), match.group(7)),
+                        (path_start.x, path_start.y, path_end.x, path_end.y),
                         (start.x, start.y, end.x, end.y),
                     ):
-                        self.assertAlmostEqual(float(actual), expected, places=5, msg=svg)
+                        self.assertAlmostEqual(actual, expected, places=5, msg=svg)
+                    center = svgshapes.get_proj(obj.Placement.Base, plane)
+                    center = App.Vector(center.x, center.y, 0)
+                    turn = (path_start - center).cross(path_end - center).z
+                    self.assertEqual(match.group(6), "1" if turn > 0 else "0", svg)
 
     @unittest.skipUnless(importlib.util.find_spec("ArchSectionPlane"), "BIM module is not installed")
     def test_section_fill_matches_outline(self):
