@@ -1420,6 +1420,73 @@ TEST_F(AssemblyObjectTest, rejectedSolveRestoresHiddenDependentPropertyFilter)  
     EXPECT_TRUE(readsY->isTouched()) << "the original dirty Y entry must be preserved";
 }
 
+TEST_F(AssemblyObjectTest, bomSiblingDoesNotGroupNestedPart)  // NOLINT
+{
+    Base::Interpreter().runStringArg(
+        "import FreeCAD as App\n"
+        "_bom_top = App.getDocument('%s').getObject('%s')\n"
+        "_bom_doc = _bom_top.Document\n"
+        "_bom_x = _bom_doc.addObject('Part::Box', 'X')\n"
+        "_bom_a = _bom_top.newObject('Assembly::AssemblyObject', 'A')\n"
+        "_bom_nested = _bom_a.newObject('App::Link', 'NestedX')\n"
+        "_bom_nested.LinkedObject = _bom_x\n"
+        "_bom_link = _bom_top.newObject('App::Link', 'TopX')\n"
+        "_bom_link.LinkedObject = _bom_x\n"
+        "_bom = _bom_top.newObject('Assembly::BomObject', 'BOM')\n"
+        "_bom.columnsNames = ['Index', 'Name', 'Quantity']\n"
+        "_bom_doc.recompute()\n",
+        getDocument()->getName(), getObject()->getNameInDocument()
+    );
+    auto* bom = freecad_cast<Assembly::BomObject*>(getDocument()->getObject("BOM"));
+    ASSERT_NE(bom, nullptr);
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(1, 2), "1");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(2, 2), "1");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(3, 2), "1");
+}
+
+TEST_F(AssemblyObjectTest, bomSiblingGroupsOnlyTopLevelLinks)  // NOLINT
+{
+    Base::Interpreter().runStringArg(
+        "import FreeCAD as App\n"
+        "_bom_top = App.getDocument('%s').getObject('%s')\n"
+        "_bom_doc = _bom_top.Document\n"
+        "_bom_x = _bom_doc.addObject('Part::Box', 'X')\n"
+        "_bom_a = _bom_top.newObject('Assembly::AssemblyObject', 'A')\n"
+        "_bom_nested = _bom_a.newObject('App::Link', 'NestedX')\n"
+        "_bom_nested.LinkedObject = _bom_x\n"
+        "_bom_link = _bom_top.newObject('App::Link', 'TopX')\n"
+        "_bom_link.LinkedObject = _bom_x\n"
+        "_bom_link2 = _bom_top.newObject('App::Link', 'TopX2')\n"
+        "_bom_link2.LinkedObject = _bom_x\n"
+        "_bom = _bom_top.newObject('Assembly::BomObject', 'BOM')\n"
+        "_bom.columnsNames = ['Index', 'Name', 'Quantity']\n"
+        "_bom_doc.recompute()\n",
+        getDocument()->getName(), getObject()->getNameInDocument()
+    );
+    auto* bom = freecad_cast<Assembly::BomObject*>(getDocument()->getObject("BOM"));
+    ASSERT_NE(bom, nullptr);
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(1, 2), "1");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(2, 2), "1");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(3, 2), "2");
+    EXPECT_EQ(bom->getText(4, 1), "");
+
+    runChecked(
+        "_bom.columnsNames = ['Index', 'Name']\n"
+        "_bom_doc.recompute()\n"
+    );
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(4, 1), "X");
+    EXPECT_EQ(bom->getText(5, 1), "");
+}
+
 TEST_F(AssemblyObjectTest, getAssemblyComponentsDeduplicatesSharedGroupMember)  // NOLINT
 {
     auto* doc = getDocument();

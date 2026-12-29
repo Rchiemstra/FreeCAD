@@ -10,8 +10,12 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
+#include <App/Part.h>
+#include <Base/Interpreter.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SoFCUnifiedSelection.h>
+
+#include "QtApplicationEnvironment.h"
 
 namespace
 {
@@ -165,4 +169,200 @@ TEST(SelectionPickPolicyTest, keepsPreferredPickWhenNoCandidatePassesGate)
     };
 
     EXPECT_EQ(Gui::SelectionPickPolicy::choosePreferredPick(candidates), 0U);
+}
+
+namespace
+{
+
+class SelectionFilterGatePythonTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        Gui::Test::ensureGuiApplication(false);
+    }
+
+    void SetUp() override
+    {
+        App::DocumentInitFlags createFlags;
+        createFlags.createView = false;
+        _docName = App::GetApplication().getUniqueDocumentName("selection_filter_gate");
+        _doc = App::GetApplication().newDocument(_docName.c_str(), "testUser", createFlags);
+        _container = static_cast<App::Part*>(_doc->addObject("App::Part", "Container"));
+        _child = _doc->addObject("App::FeatureTest", "Child");
+        _unparented = _doc->addObject("App::FeatureTest", "Unparented");
+        ASSERT_NE(_container, nullptr);
+        ASSERT_NE(_child, nullptr);
+        ASSERT_NE(_unparented, nullptr);
+        _container->addObject(_child);
+        _doc->recompute();
+        Gui::Selection().rmvSelectionGate();
+        Gui::Selection().clearSelection();
+    }
+
+    void TearDown() override
+    {
+        Gui::Selection().rmvSelectionGate();
+        Gui::Selection().clearSelection();
+        if (App::GetApplication().getDocument(_docName.c_str())) {
+            App::GetApplication().closeDocument(_docName.c_str());
+        }
+    }
+
+    static std::string fetchPythonError()
+    {
+        PyObject* type = nullptr;
+        PyObject* value = nullptr;
+        PyObject* traceback = nullptr;
+        PyErr_Fetch(&type, &value, &traceback);
+        PyErr_NormalizeException(&type, &value, &traceback);
+        std::string message;
+        if (value) {
+            if (PyObject* text = PyObject_Str(value)) {
+                if (const char* utf8 = PyUnicode_AsUTF8(text)) {
+                    message = utf8;
+                }
+                Py_DECREF(text);
+            }
+        }
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(traceback);
+        return message;
+    }
+
+    static void runPython(PyObject* globals, const char* script)
+    {
+        PyObject* result = PyRun_String(script, Py_file_input, globals, globals);
+        if (!result) {
+            FAIL() << "Python execution failed: " << fetchPythonError();
+        }
+        Py_DECREF(result);
+    }
+
+    std::string _docName;
+    App::Document* _doc {};
+    App::Part* _container {};
+    App::DocumentObject* _child {};
+    App::DocumentObject* _unparented {};
+};
+
+}  // namespace
+
+TEST_F(SelectionFilterGatePythonTest, filterGateHonorsExplicitResolveModesAndRefcounts)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* globals = PyDict_New();
+    ASSERT_NE(globals, nullptr);
+    PyDict_SetItemString(globals, "__builtins__", PyEval_GetBuiltins());
+
+    runPython(
+        globals,
+        "import FreeCADGui as Gui\n"
+        "part_filter = Gui.Selection.Filter('SELECT App::Part')\n"
+        "child_filter = Gui.Selection.Filter('SELECT App::FeatureTest')\n"
+    );
+    PyObject* partFilter = PyDict_GetItemString(globals, "part_filter");
+    PyObject* childFilter = PyDict_GetItemString(globals, "child_filter");
+    ASSERT_NE(partFilter, nullptr);
+    ASSERT_NE(childFilter, nullptr);
+    const Py_ssize_t partRefsBefore = Py_REFCNT(partFilter);
+    const Py_ssize_t childRefsBefore = Py_REFCNT(childFilter);
+
+    // resolve=0 (NoResolve) tests the container itself (App::Part).
+    runPython(globals, "Gui.Selection.addSelectionGate(part_filter, 0)\n");
+    EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
+    EXPECT_EQ(Py_REFCNT(partFilter), partRefsBefore + 1);
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _unparented));
+
+    // resolve=1 (OldStyleElement) resolves "Child." to the child (App::FeatureTest).
+    runPython(globals, "Gui.Selection.addSelectionGate(part_filter, 1)\n");
+    EXPECT_EQ(Py_REFCNT(partFilter), partRefsBefore + 1);
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _container, "Child."));
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container));
+
+    runPython(globals, "Gui.Selection.addSelectionGate(child_filter, 0)\n");
+    EXPECT_EQ(Py_REFCNT(partFilter), partRefsBefore);
+    EXPECT_EQ(Py_REFCNT(childFilter), childRefsBefore + 1);
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _container, "Child."));
+
+    runPython(globals, "Gui.Selection.addSelectionGate(child_filter, 1)\n");
+    EXPECT_EQ(Py_REFCNT(childFilter), childRefsBefore + 1);
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
+
+    runPython(globals, "Gui.Selection.removeSelectionGate()\n");
+    EXPECT_FALSE(Gui::Selection().hasSelectionGate(_doc));
+    EXPECT_EQ(Py_REFCNT(partFilter), partRefsBefore);
+    EXPECT_EQ(Py_REFCNT(childFilter), childRefsBefore);
+
+    Py_DECREF(globals);
+}
+
+TEST_F(SelectionFilterGatePythonTest, filterGateOptionalResolveAndTemporaryFilterLifetime)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* globals = PyDict_New();
+    ASSERT_NE(globals, nullptr);
+    PyDict_SetItemString(globals, "__builtins__", PyEval_GetBuiltins());
+
+    runPython(
+        globals,
+        "import gc, FreeCADGui as Gui\n"
+        "part_filter = Gui.Selection.Filter('SELECT App::Part')\n"
+        "child_filter = Gui.Selection.Filter('SELECT App::FeatureTest')\n"
+        "Gui.Selection.addSelectionGate(child_filter)\n"
+    );
+    EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
+
+    runPython(globals, "Gui.Selection.addSelectionGate(part_filter)\n");
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _container, "Child."));
+
+    // A temporary Filter dropped immediately in Python must stay alive while active.
+    runPython(
+        globals,
+        "Gui.Selection.addSelectionGate(Gui.Selection.Filter('SELECT App::Part'), 0)\n"
+        "gc.collect()\n"
+    );
+    EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
+
+    runPython(globals, "Gui.Selection.removeSelectionGate()\n");
+    EXPECT_FALSE(Gui::Selection().hasSelectionGate(_doc));
+
+    Py_DECREF(globals);
+}
+
+TEST_F(SelectionFilterGatePythonTest, filterGateInvalidResolveAndGenericGateFallback)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* globals = PyDict_New();
+    ASSERT_NE(globals, nullptr);
+    PyDict_SetItemString(globals, "__builtins__", PyEval_GetBuiltins());
+
+    runPython(
+        globals,
+        "import FreeCADGui as Gui\n"
+        "part_filter = Gui.Selection.Filter('SELECT App::Part')\n"
+        "try:\n"
+        "    Gui.Selection.addSelectionGate(part_filter, 99)\n"
+        "except ValueError:\n"
+        "    raised_value_error = True\n"
+        "else:\n"
+        "    raised_value_error = False\n"
+        "assert raised_value_error\n"
+        "class GenericGate:\n"
+        "    def allow(self, doc, obj, sub):\n"
+        "        return obj.isDerivedFrom('App::Part')\n"
+        "Gui.Selection.addSelectionGate(GenericGate(), 0)\n"
+    );
+    EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
+    EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _unparented));
+
+    runPython(globals, "Gui.Selection.removeSelectionGate()\n");
+    EXPECT_FALSE(Gui::Selection().hasSelectionGate(_doc));
+
+    Py_DECREF(globals);
 }
