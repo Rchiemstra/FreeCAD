@@ -65,7 +65,7 @@ bool GCodeParser::Parse(const char* filename)
         }
     }
     fclose(fl);
-    return false;
+    return true;
 }
 
 const char* GCodeParser::GetNextToken(const char* ptr, GCToken* token)

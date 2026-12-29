@@ -25,6 +25,7 @@
 #pragma once
 
 #include "MillMotion.h"
+#include <Mod/CAM/PathGlobal.h>
 #include <vector>
 
 namespace CAMSimulator
@@ -42,12 +43,12 @@ class GCodeParser
 public:
     GCodeParser()
     {}
-    virtual ~GCodeParser();
+    virtual CAMSimulatorExport ~GCodeParser();
 
-    void Clear();
+    CAMSimulatorExport void Clear();
 
-    bool Parse(const char* filename);
-    bool AddLine(const char* ptr);
+    CAMSimulatorExport bool Parse(const char* filename);
+    CAMSimulatorExport bool AddLine(const char* ptr);
 
 public:
     std::vector<MillMotion> Operations;
