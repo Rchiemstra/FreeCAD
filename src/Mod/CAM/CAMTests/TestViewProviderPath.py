@@ -100,7 +100,7 @@ class _PathViewProxy:
 
 
 class TestViewProviderPath(unittest.TestCase):
-    """Regression tests for ViewProviderPath StartPosition updates."""
+    """Regression tests for ViewProviderPath updates and bounding boxes."""
 
     def setUp(self):
         self.doc = FreeCAD.newDocument("TestViewProviderPath")
@@ -192,7 +192,7 @@ class TestViewProviderPath(unittest.TestCase):
         self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 5.0, 0.0))
 
         bbox = vobj.getBoundingBox()
-        self.assertAlmostEqual(bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(bbox.XMin, 0.0, places=5)
         self.assertAlmostEqual(bbox.XMax, 10.0, places=5)
         self.assertAlmostEqual(bbox.YMin, 5.0, places=5)
         self.assertAlmostEqual(bbox.YMax, 5.0, places=5)
@@ -201,7 +201,7 @@ class TestViewProviderPath(unittest.TestCase):
 
         bbox_node = _find_bbox_node(vobj)
         self.assertIsNotNone(bbox_node)
-        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (10.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (0.0, 5.0, 0.0))
         self._assertVectorTupleAlmostEqual(tuple(bbox_node.maxBounds.getValue()), (10.0, 5.0, 0.0))
 
         tracker = _VisibilityChangeTracker(feat.Name)
@@ -226,14 +226,14 @@ class TestViewProviderPath(unittest.TestCase):
         self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 7.0, 0.0))
 
         bbox = vobj.getBoundingBox()
-        self.assertAlmostEqual(bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(bbox.XMin, 0.0, places=5)
         self.assertAlmostEqual(bbox.XMax, 10.0, places=5)
         self.assertAlmostEqual(bbox.YMin, 7.0, places=5)
         self.assertAlmostEqual(bbox.YMax, 7.0, places=5)
         self.assertAlmostEqual(bbox.ZMin, 0.0, places=5)
         self.assertAlmostEqual(bbox.ZMax, 0.0, places=5)
 
-        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (10.0, 7.0, 0.0))
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (0.0, 7.0, 0.0))
         self._assertVectorTupleAlmostEqual(tuple(bbox_node.maxBounds.getValue()), (10.0, 7.0, 0.0))
 
         self.doc.undo()
@@ -280,7 +280,7 @@ class TestViewProviderPath(unittest.TestCase):
         self._assertVectorTupleAlmostEqual(marker_pts[2], (20.0, 9.0, 4.0))
 
         updated_bbox = vobj.getBoundingBox()
-        self.assertAlmostEqual(updated_bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(updated_bbox.XMin, 0.0, places=5)
         self.assertAlmostEqual(updated_bbox.XMax, 20.0, places=5)
         self.assertAlmostEqual(updated_bbox.YMin, 9.0, places=5)
         self.assertAlmostEqual(updated_bbox.YMax, 9.0, places=5)
@@ -323,7 +323,7 @@ class TestViewProviderPath(unittest.TestCase):
         self._assertVectorTupleAlmostEqual(marker_pts[3], (16.0, 15.0, 2.0))
 
         updated_bbox = arc_vobj.getBoundingBox()
-        self.assertAlmostEqual(updated_bbox.XMin, 11.0, places=5)
+        self.assertAlmostEqual(updated_bbox.XMin, 1.0, places=5)
         self.assertAlmostEqual(updated_bbox.XMax, 21.0, places=5)
         self.assertAlmostEqual(updated_bbox.YMin, 15.0, places=5)
         self.assertAlmostEqual(updated_bbox.YMax - initial_bbox.YMax, 10.0, places=4)
@@ -351,3 +351,62 @@ class TestViewProviderPath(unittest.TestCase):
         comp_bbox = comp_vobj.getBoundingBox()
         self.assertAlmostEqual(comp_bbox.YMin, 8.0, places=5)
         self.assertAlmostEqual(comp_bbox.YMax, 8.0, places=5)
+
+    def test_bounding_box_includes_first_vertex(self):
+        # Empty coordinate set runs zero iterations and produces an invalid (empty) bounding box.
+        feat = self.doc.addObject("Path::Feature", "TwoPointPath")
+        vobj = feat.ViewObject
+        empty_lines, _ = _find_path_coords(vobj)
+        self.assertEqual(empty_lines, [])
+        self.assertFalse(vobj.getBoundingBox().isValid())
+
+        # Two-point path from (0, 0, 0) to (10, 0, 0) must include vertex 0 in the bounding box.
+        vobj.StartPosition = FreeCAD.Vector(0, 0, 0)
+        feat.Path = Path.Path([Path.Command("G0", {"X": 10})])
+        vobj.BoundingBox = True
+
+        line_pts, _ = _find_path_coords(vobj)
+        self.assertEqual(len(line_pts), 2)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (0.0, 0.0, 0.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (10.0, 0.0, 0.0))
+
+        bbox = vobj.getBoundingBox()
+        self.assertTrue(bbox.isValid())
+        self.assertAlmostEqual(bbox.XMin, 0.0, places=5)
+        self.assertAlmostEqual(bbox.XMax, 10.0, places=5)
+        self.assertAlmostEqual(bbox.YMin, 0.0, places=5)
+        self.assertAlmostEqual(bbox.YMax, 0.0, places=5)
+        self.assertAlmostEqual(bbox.ZMin, 0.0, places=5)
+        self.assertAlmostEqual(bbox.ZMax, 0.0, places=5)
+
+        # Matches Toolpath.BoundBox and updates the visual SoFCBoundingBox node.
+        path_bbox = feat.Path.BoundBox
+        self.assertAlmostEqual(bbox.XMin, path_bbox.XMin, places=5)
+        self.assertAlmostEqual(bbox.XMax, path_bbox.XMax, places=5)
+
+        bbox_node = _find_bbox_node(vobj)
+        self.assertIsNotNone(bbox_node)
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (0.0, 0.0, 0.0))
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.maxBounds.getValue()), (10.0, 0.0, 0.0))
+
+        # First vertex outside the remaining points on all three axes must expand all mins.
+        vobj.StartPosition = FreeCAD.Vector(-5, -3, -2)
+        feat.Path = Path.Path(
+            [
+                Path.Command("G0", {"X": 10, "Y": 4, "Z": 6}),
+                Path.Command("G1", {"X": 20, "Y": 8, "Z": 12}),
+            ]
+        )
+        expanded = vobj.getBoundingBox()
+        self.assertAlmostEqual(expanded.XMin, -5.0, places=5)
+        self.assertAlmostEqual(expanded.XMax, 20.0, places=5)
+        self.assertAlmostEqual(expanded.YMin, -3.0, places=5)
+        self.assertAlmostEqual(expanded.YMax, 8.0, places=5)
+        self.assertAlmostEqual(expanded.ZMin, -2.0, places=5)
+        self.assertAlmostEqual(expanded.ZMax, 12.0, places=5)
+        self._assertVectorTupleAlmostEqual(
+            tuple(bbox_node.minBounds.getValue()), (-5.0, -3.0, -2.0)
+        )
+        self._assertVectorTupleAlmostEqual(
+            tuple(bbox_node.maxBounds.getValue()), (20.0, 8.0, 12.0)
+        )

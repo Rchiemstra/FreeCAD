@@ -836,7 +836,7 @@ Base::BoundBox3d ViewProviderPath::_getBoundingBox(
         bboxCached = true;
         Base::BoundBox3d bbox;
         Base::Vector3d pt;
-        for (int i = 1; i < pcLineCoords->point.getNum(); i++) {
+        for (int i = 0; i < pcLineCoords->point.getNum(); i++) {
             pt.x = pcLineCoords->point[i].getValue()[0];
             pt.y = pcLineCoords->point[i].getValue()[1];
             pt.z = pcLineCoords->point[i].getValue()[2];
