@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+# ***************************************************************************
+# *   Copyright (c) 2026 FreeCAD Team                                       *
+# *                                                                         *
+# *   This program is free software; you can redistribute it and/or modify  *
+# *   it under the terms of the GNU Lesser General Public License (LGPL)    *
+# *   as published by the Free Software Foundation; either version 2 of     *
+# *   the License, or (at your option) any later version.                   *
+# *   for detail see the LICENSE text file.                                 *
+# *                                                                         *
+# *   This program is distributed in the hope that it will be useful,       *
+# *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+# *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the          *
+# *   GNU Library General Public License for more details.                  *
+# *                                                                         *
+# *   You should have received a copy of the GNU Library General Public     *
+# *   License along with this program; if not, write to the Free Software   *
+# *   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307   *
+# *   USA                                                                   *
+# *                                                                         *
+# ***************************************************************************
+
+"""GUI unit tests for PathGui::ViewProviderPath."""
+
+import unittest
+
+import FreeCAD
+import Path
+from pivy import coin
+
+
+def _find_path_coords(view_object):
+    """Return (line_points, marker_points) extracted from ViewProviderPath's Coin graph."""
+    search = coin.SoSearchAction()
+    search.setType(coin.SoCoordinate3.getClassTypeId())
+    search.setInterest(coin.SoSearchAction.ALL)
+    search.setSearchingAll(True)
+    search.apply(view_object.RootNode)
+
+    line_points = None
+    marker_points = None
+    paths = search.getPaths()
+    for i in range(paths.getLength()):
+        full_path = paths[i]
+        coord_node = full_path.getTail()
+        parent = full_path.getNodeFromTail(1)
+        pts = [tuple(coord_node.point[j].getValue()) for j in range(coord_node.point.getNum())]
+        has_point_set = False
+        has_line_set = False
+        for c in range(parent.getNumChildren()):
+            child = parent.getChild(c)
+            if child.isOfType(coin.SoPointSet.getClassTypeId()):
+                has_point_set = True
+            elif child.isOfType(coin.SoIndexedLineSet.getClassTypeId()):
+                has_line_set = True
+        if has_line_set:
+            line_points = pts
+        elif has_point_set:
+            marker_points = pts
+
+    return line_points, marker_points
+
+
+def _find_bbox_node(view_object):
+    """Return the SoFCBoundingBox node under ViewProviderPath's RootNode, or None."""
+    bbox_type = coin.SoType.fromName("SoFCBoundingBox")
+    if bbox_type.isBad():
+        return None
+    search = coin.SoSearchAction()
+    search.setType(bbox_type)
+    search.setInterest(coin.SoSearchAction.FIRST)
+    search.setSearchingAll(True)
+    search.apply(view_object.RootNode)
+    found = search.getPath()
+    return found.getTail() if found else None
+
+
+class _VisibilityChangeTracker:
+    def __init__(self, target_name):
+        self.target_name = target_name
+        self.visibility_changes = 0
+
+    def slotChangedObject(self, obj, prop):
+        if obj.Name == self.target_name and prop == "Visibility":
+            self.visibility_changes += 1
+
+
+class _PathViewProxy:
+    def attach(self, vobj):
+        pass
+
+    def dumps(self):
+        return None
+
+    def loads(self, state):
+        return None
+
+
+class TestViewProviderPath(unittest.TestCase):
+    """Regression tests for ViewProviderPath StartPosition updates."""
+
+    def setUp(self):
+        self.doc = FreeCAD.newDocument("TestViewProviderPath")
+
+    def tearDown(self):
+        FreeCAD.closeDocument(self.doc.Name)
+
+    def _assertVectorTupleAlmostEqual(self, actual, expected, places=5):
+        self.assertEqual(len(actual), 3)
+        for a, e in zip(actual, expected):
+            self.assertAlmostEqual(a, e, places=places)
+
+    def test_start_position_rebuilds_vertices_markers_and_bbox(self):
+        feat = self.doc.addObject("Path::Feature", "Toolpath")
+        vobj = feat.ViewObject
+        vobj.StartPosition = FreeCAD.Vector(0, 5, 0)
+        feat.Path = Path.Path([Path.Command("G0", {"X": 10})])
+        vobj.BoundingBox = True
+
+        line_pts, marker_pts = _find_path_coords(vobj)
+        self.assertEqual(len(line_pts), 2)
+        self.assertEqual(len(marker_pts), 2)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (0.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (10.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[0], (0.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 5.0, 0.0))
+
+        bbox = vobj.getBoundingBox()
+        self.assertAlmostEqual(bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(bbox.XMax, 10.0, places=5)
+        self.assertAlmostEqual(bbox.YMin, 5.0, places=5)
+        self.assertAlmostEqual(bbox.YMax, 5.0, places=5)
+        self.assertAlmostEqual(bbox.ZMin, 0.0, places=5)
+        self.assertAlmostEqual(bbox.ZMax, 0.0, places=5)
+
+        bbox_node = _find_bbox_node(vobj)
+        self.assertIsNotNone(bbox_node)
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (10.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.maxBounds.getValue()), (10.0, 5.0, 0.0))
+
+        tracker = _VisibilityChangeTracker(feat.Name)
+        FreeCAD.addDocumentObserver(tracker)
+        try:
+            self.doc.openTransaction("ChangeStartPosition")
+            vobj.StartPosition = FreeCAD.Vector(0, 7, 0)
+            self.doc.commitTransaction()
+        finally:
+            FreeCAD.removeDocumentObserver(tracker)
+
+        self.assertTrue(vobj.isVisible())
+        self.assertTrue(feat.Visibility)
+        self.assertEqual(tracker.visibility_changes, 0)
+
+        line_pts, marker_pts = _find_path_coords(vobj)
+        self.assertEqual(len(line_pts), 2)
+        self.assertEqual(len(marker_pts), 2)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (0.0, 7.0, 0.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (10.0, 7.0, 0.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[0], (0.0, 7.0, 0.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 7.0, 0.0))
+
+        bbox = vobj.getBoundingBox()
+        self.assertAlmostEqual(bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(bbox.XMax, 10.0, places=5)
+        self.assertAlmostEqual(bbox.YMin, 7.0, places=5)
+        self.assertAlmostEqual(bbox.YMax, 7.0, places=5)
+        self.assertAlmostEqual(bbox.ZMin, 0.0, places=5)
+        self.assertAlmostEqual(bbox.ZMax, 0.0, places=5)
+
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.minBounds.getValue()), (10.0, 7.0, 0.0))
+        self._assertVectorTupleAlmostEqual(tuple(bbox_node.maxBounds.getValue()), (10.0, 7.0, 0.0))
+
+        self.doc.undo()
+        line_pts, marker_pts = _find_path_coords(vobj)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (0.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (10.0, 5.0, 0.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 5.0, 0.0))
+        bbox = vobj.getBoundingBox()
+        self.assertAlmostEqual(bbox.YMin, 5.0, places=5)
+        self.assertAlmostEqual(bbox.YMax, 5.0, places=5)
+
+    def test_start_position_rebuilds_when_hidden_and_preserves_hidden_state(self):
+        feat = self.doc.addObject("Path::Feature", "HiddenToolpath")
+        vobj = feat.ViewObject
+        vobj.StartPosition = FreeCAD.Vector(0, 2, 1)
+        feat.Path = Path.Path(
+            [
+                Path.Command("G0", {"X": 10}),
+                Path.Command("G1", {"X": 20}),
+            ]
+        )
+
+        # Populate bboxCache while visible, then hide before mutating StartPosition.
+        initial_bbox = vobj.getBoundingBox()
+        self.assertAlmostEqual(initial_bbox.YMin, 2.0, places=5)
+        self.assertAlmostEqual(initial_bbox.ZMin, 1.0, places=5)
+
+        vobj.Visibility = False
+        self.assertFalse(vobj.isVisible())
+
+        vobj.StartPosition = FreeCAD.Vector(0, 9, 4)
+
+        self.assertFalse(vobj.isVisible())
+        self.assertFalse(feat.Visibility)
+
+        line_pts, marker_pts = _find_path_coords(vobj)
+        self.assertEqual(len(line_pts), 3)
+        self.assertEqual(len(marker_pts), 3)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (0.0, 9.0, 4.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (10.0, 9.0, 4.0))
+        self._assertVectorTupleAlmostEqual(line_pts[2], (20.0, 9.0, 4.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[0], (0.0, 9.0, 4.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[1], (10.0, 9.0, 4.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[2], (20.0, 9.0, 4.0))
+
+        updated_bbox = vobj.getBoundingBox()
+        self.assertAlmostEqual(updated_bbox.XMin, 10.0, places=5)
+        self.assertAlmostEqual(updated_bbox.XMax, 20.0, places=5)
+        self.assertAlmostEqual(updated_bbox.YMin, 9.0, places=5)
+        self.assertAlmostEqual(updated_bbox.YMax, 9.0, places=5)
+        self.assertAlmostEqual(updated_bbox.ZMin, 4.0, places=5)
+        self.assertAlmostEqual(updated_bbox.ZMax, 4.0, places=5)
+
+    def test_start_position_rebuilds_relative_arc_and_subclasses(self):
+        # Relative moves and arcs depend on StartPosition for every downstream vertex and center.
+        arc_feat = self.doc.addObject("Path::FeaturePython", "RelativeArcPath")
+        arc_vobj = arc_feat.ViewObject
+        arc_vobj.Proxy = _PathViewProxy()
+        arc_vobj.StartPosition = FreeCAD.Vector(0, 5, 0)
+        arc_feat.Path = Path.Path(
+            [
+                Path.Command("G91"),
+                Path.Command("G1", {"X": 10}),
+                Path.Command("G2", {"X": 10, "Y": 0, "I": 5, "J": 0}),
+            ]
+        )
+        arc_vobj.StartIndex = 1
+        arc_vobj.ShowCount = 2
+
+        initial_bbox = arc_vobj.getBoundingBox()
+        self.assertAlmostEqual(initial_bbox.YMin, 5.0, places=5)
+        self.assertGreater(initial_bbox.YMax, 9.9)
+        self.assertLessEqual(initial_bbox.YMax, 10.0 + 1e-5)
+
+        arc_vobj.StartPosition = FreeCAD.Vector(1, 15, 2)
+
+        line_pts, marker_pts = _find_path_coords(arc_vobj)
+        self.assertGreater(len(line_pts), 3)
+        self._assertVectorTupleAlmostEqual(line_pts[0], (1.0, 15.0, 2.0))
+        self._assertVectorTupleAlmostEqual(line_pts[1], (11.0, 15.0, 2.0))
+        self._assertVectorTupleAlmostEqual(line_pts[-1], (21.0, 15.0, 2.0))
+        # Markers: start, G1 endpoint, G2 endpoint, G2 center (16, 15, 2).
+        self.assertEqual(len(marker_pts), 4)
+        self._assertVectorTupleAlmostEqual(marker_pts[0], (1.0, 15.0, 2.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[1], (11.0, 15.0, 2.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[2], (21.0, 15.0, 2.0))
+        self._assertVectorTupleAlmostEqual(marker_pts[3], (16.0, 15.0, 2.0))
+
+        updated_bbox = arc_vobj.getBoundingBox()
+        self.assertAlmostEqual(updated_bbox.XMin, 11.0, places=5)
+        self.assertAlmostEqual(updated_bbox.XMax, 21.0, places=5)
+        self.assertAlmostEqual(updated_bbox.YMin, 15.0, places=5)
+        self.assertAlmostEqual(updated_bbox.YMax - initial_bbox.YMax, 10.0, places=4)
+        self.assertAlmostEqual(updated_bbox.ZMin, 2.0, places=5)
+        self.assertAlmostEqual(updated_bbox.ZMax, 2.0, places=5)
+
+        # Compound subclass (ViewProviderPathCompound) inherits the same StartPosition rebuild.
+        child = self.doc.addObject("Path::Feature", "ChildPath")
+        child.Path = Path.Path([Path.Command("G0", {"X": 10})])
+        compound = self.doc.addObject("Path::FeatureCompound", "CompoundPath")
+        compound.Group = [child]
+        self.doc.recompute()
+
+        comp_vobj = compound.ViewObject
+        comp_vobj.StartPosition = FreeCAD.Vector(0, 3, 0)
+        comp_bbox = comp_vobj.getBoundingBox()
+        self.assertAlmostEqual(comp_bbox.YMin, 3.0, places=5)
+        self.assertAlmostEqual(comp_bbox.YMax, 3.0, places=5)
+
+        comp_vobj.StartPosition = FreeCAD.Vector(0, 8, 0)
+        comp_lines, comp_markers = _find_path_coords(comp_vobj)
+        self._assertVectorTupleAlmostEqual(comp_lines[0], (0.0, 8.0, 0.0))
+        self._assertVectorTupleAlmostEqual(comp_lines[1], (10.0, 8.0, 0.0))
+        self._assertVectorTupleAlmostEqual(comp_markers[1], (10.0, 8.0, 0.0))
+        comp_bbox = comp_vobj.getBoundingBox()
+        self.assertAlmostEqual(comp_bbox.YMin, 8.0, places=5)
+        self.assertAlmostEqual(comp_bbox.YMax, 8.0, places=5)
