@@ -119,9 +119,11 @@ class ifc_object:
                         child.touch()
             else:
                 obj.Proxy.cached = True
-                QtCore.QTimer.singleShot(100, obj.touch)
-            QtCore.QTimer.singleShot(100, obj.Document.recompute)
-            QtCore.QTimer.singleShot(100, self.fit_all)
+                if FreeCAD.GuiUp:
+                    QtCore.QTimer.singleShot(100, obj.touch)
+            if FreeCAD.GuiUp:
+                QtCore.QTimer.singleShot(100, obj.Document.recompute)
+                QtCore.QTimer.singleShot(100, self.fit_all)
 
     def assign_classification(self, obj):
         """

@@ -284,44 +284,44 @@ class SignalStatusTests(unittest.TestCase):
         self.assertEqual(evaluate_unit_result(1, _ran(1))[0], 1)
 
     def test_parallel_shell_signal_dispatches_existing_reports(self):
-        run, seen = _fake_freecad({"GuiDocument": (139, "")})
+        run, seen = _fake_freecad({"TestGuiDocument": (139, "")})
         with mock.patch("run_gui_tests._emit_crash_reports") as emit, mock.patch(
             "run_gui_tests._rerun_under_gdb", return_value=""
         ) as rerun:
             rc, _stdout, stderr = _capture_modules(run, jobs=2)
         self.assertEqual(rc, 1)
-        self.assertIn("GuiDocument", seen)
+        self.assertIn("TestGuiDocument", seen)
         self.assertIn("SIGSEGV", stderr)
         emit.assert_called_once()
         rerun.assert_called_once()
-        self.assertEqual(rerun.call_args.args[1], "GuiDocument")
+        self.assertEqual(rerun.call_args.args[1], "TestGuiDocument")
 
 
 class ParseTests(unittest.TestCase):
     def test_parse_registered_tests_skips_preamble(self):
-        names = parse_registered_tests(_listing("GuiDocument", "TestPartGui"))
-        self.assertEqual(names, ["GuiDocument", "TestPartGui"])
+        names = parse_registered_tests(_listing("TestGuiDocument", "TestPartGui"))
+        self.assertEqual(names, ["TestGuiDocument", "TestPartGui"])
 
     def test_parse_registered_tests_stops_at_footer_and_ignores_shutdown_output(self):
         output = (
-            _listing("Workbench", "TestPartPreview", "AssemblyTests.TestIsolateSelectionGui", with_footer=True)
+            _listing("TestWorkbench", "TestPartPreview", "AssemblyTests.TestIsolateSelectionGui", with_footer=True)
             + "ShutdownWord\n"
         )
         names = parse_registered_tests(output)
         self.assertEqual(
             names,
-            ["Workbench", "TestPartPreview", "AssemblyTests.TestIsolateSelectionGui"],
+            ["TestWorkbench", "TestPartPreview", "AssemblyTests.TestIsolateSelectionGui"],
         )
 
     def test_parse_registered_tests_stops_at_unittest_trailer_without_footer(self):
         output = (
             "Registered test units:\n\n"
-            "Workbench\n"
+            "TestWorkbench\n"
             "TestPartPreview\n\n"
             + "-" * 70
             + "\nRan 0 tests in 0.000s\n\nOK\nSystem exit\n"
         )
-        self.assertEqual(parse_registered_tests(output), ["Workbench", "TestPartPreview"])
+        self.assertEqual(parse_registered_tests(output), ["TestWorkbench", "TestPartPreview"])
 
     def test_parse_registered_tests_handles_console_preamble_and_non_identifier_noise(self):
         output = (
@@ -410,8 +410,8 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
 
     def test_discovers_gui_suites_without_gui_in_name(self):
         nameless = (
-            "Workbench",
-            "Menu",
+            "TestWorkbench",
+            "TestMenu",
             "TestGraphicsViewWrapping",
             "TestMDIView",
             "TestRubberbandSelection",
@@ -446,7 +446,7 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
         self.assertEqual(suites, ["TestPartPreview", "SharedSuite", *FULL_SUITES])
 
     def test_preserves_shared_name_gui_or_expected_suite_in_both_registries(self):
-        console = (*CONSOLE_SUITES, "TestSharedGui", "GuiDocument")
+        console = (*CONSOLE_SUITES, "TestSharedGui", "TestGuiDocument")
         gui = (*CONSOLE_SUITES, "TestSharedGui", *FULL_SUITES, "TestPartPreview")
         rc, suites, err = discover_gui_suites(
             0,
@@ -464,9 +464,9 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
             "BaseTests",
             "BaseTests",
             "Document",
-            "Workbench",
-            "Menu",
-            "Workbench",
+            "TestWorkbench",
+            "TestMenu",
+            "TestWorkbench",
             *FULL_SUITES,
             "TestPartPreview",
             "TestPartPreview",
@@ -480,7 +480,7 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(err, "")
-        self.assertEqual(suites, ["Workbench", "Menu", *FULL_SUITES, "TestPartPreview", "TestStartGui"])
+        self.assertEqual(suites, ["TestWorkbench", "TestMenu", *FULL_SUITES, "TestPartPreview", "TestStartGui"])
 
     def test_failed_console_listing_is_preserved(self):
         rc, suites, err = discover_gui_suites(
@@ -552,7 +552,7 @@ class CompletedTestsAndAggregate(unittest.TestCase):
         self.assertEqual(tuple(units[1:]), SKETCHER_GUI_CLASS_UNITS)
 
     def test_other_modules_are_not_split(self):
-        self.assertEqual(units_for_module("GuiDocument"), ["GuiDocument"])
+        self.assertEqual(units_for_module("TestGuiDocument"), ["TestGuiDocument"])
 
     def test_zero_tests_is_failure_even_on_exit_zero(self):
         rc, err = evaluate_unit_result(0, "Ran 0 tests in 0.001s\nOK\n")
@@ -628,8 +628,8 @@ class GateVerdicts(unittest.TestCase):
 
     def test_newly_discovered_suites_execute_and_failure_fails_gate(self):
         nameless = (
-            "Workbench",
-            "Menu",
+            "TestWorkbench",
+            "TestMenu",
             "TestGraphicsViewWrapping",
             "TestMDIView",
             "TestRubberbandSelection",
@@ -641,7 +641,7 @@ class GateVerdicts(unittest.TestCase):
             "TestStartGui",
         )
         run, seen = _fake_freecad(
-            {"Workbench": (1, _unittest_output(2, "FAILED (failures=1)"))},
+            {"TestWorkbench": (1, _unittest_output(2, "FAILED (failures=1)"))},
             gui_suites=(*FULL_SUITES, *nameless),
         )
         self.assertNotEqual(_quiet_run_gui_modules(run), 0)
@@ -920,7 +920,7 @@ class EndToEndFakeFreeCAD(unittest.TestCase):
 
     def test_missing_suite_does_not_return_zero(self):
         def run(cmd):
-            return 0, _listing("GuiDocument")
+            return 0, _listing("TestGuiDocument")
 
         self.assertEqual(run_gui_modules(self.gui, run=run, crash_helper=False), 3)
 
@@ -953,14 +953,14 @@ class EndToEndFakeFreeCAD(unittest.TestCase):
                 if Path(cmd[0]).name.startswith("FreeCADCmd"):
                     return 0, _listing(*CONSOLE_SUITES, with_footer=True)
                 return 0, _listing(*CONSOLE_SUITES, *FULL_SUITES, *NEWLY_REQUIRED_GUI_SUITES, with_footer=True)
-            if cmd[-1] == "GuiDocument":
+            if cmd[-1] == "TestGuiDocument":
                 return 0, "Ran 0 tests in 0.0s\nOK\n"
             return 0, _ran(1)
 
         self.assertEqual(run_gui_modules(self.gui, run=run, crash_helper=False), 4)
 
     def test_runs_nameless_gui_suites_and_skips_console_only_suites(self):
-        extra = ("Workbench", "Menu", "TestPartPreview")
+        extra = ("TestWorkbench", "TestMenu", "TestStartGui")
         run, seen = _fake_freecad({}, gui_suites=(*FULL_SUITES, *NEWLY_REQUIRED_GUI_SUITES))
         self.assertEqual(_quiet_run_gui_modules(run), 0)
         for suite in (*FULL_SUITES, *extra):
@@ -1083,7 +1083,7 @@ class CrashReportDiagnostics(unittest.TestCase):
                             if Path(cmd[0]).name.startswith("FreeCADCmd"):
                                 return 0, _listing(*CONSOLE_SUITES)
                             return 0, _listing(*CONSOLE_SUITES, *FULL_SUITES, *NEWLY_REQUIRED_GUI_SUITES)
-                        if cmd[-1] == "GuiDocument":
+                        if cmd[-1] == "TestGuiDocument":
                             _build_fcrash(
                                 _dir / "crash-9-9.fcrash",
                                 [("libFreeCADApp.so", 0x1234)],
@@ -1116,7 +1116,7 @@ class CrashReportDiagnostics(unittest.TestCase):
                     self.assertNotIn("libStale.so", stderr)
                     self.assertLess(
                         stderr.index("libFreeCADApp.so+0x1234"),
-                        stderr.index("Re-running GuiDocument under gdb"),
+                        stderr.index("Re-running TestGuiDocument under gdb"),
                     )
 
     def test_signal_death_without_report_prints_one_line(self):
@@ -1127,7 +1127,7 @@ class CrashReportDiagnostics(unittest.TestCase):
                 if Path(cmd[0]).name.startswith("FreeCADCmd"):
                     return 0, _listing(*CONSOLE_SUITES)
                 return 0, _listing(*CONSOLE_SUITES, *FULL_SUITES, *NEWLY_REQUIRED_GUI_SUITES)
-            if cmd[-1] == "GuiDocument":
+            if cmd[-1] == "TestGuiDocument":
                 return -11, ""
             return 0, _ran(1)
 

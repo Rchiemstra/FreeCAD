@@ -408,7 +408,8 @@ def create_children(
     assign_groups(children)
     # TEST: mark new objects to recompute
     objs = [get_object(c) for c in children]
-    QtCore.QTimer.singleShot(0, lambda: recompute(objs))
+    if FreeCAD.GuiUp:
+        QtCore.QTimer.singleShot(0, lambda: recompute(objs))
     return result
 
 
@@ -1834,7 +1835,8 @@ def load_orphans(obj):
                 project.Proxy.addObject(project, o)
 
     # TEST: Try recomputing
-    QtCore.QTimer.singleShot(0, lambda: recompute(objs))
+    if FreeCAD.GuiUp:
+        QtCore.QTimer.singleShot(0, lambda: recompute(objs))
 
 
 def remove_tree(objs):

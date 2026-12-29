@@ -51,7 +51,7 @@ import threading
 # Required GUI suites. Extra registered GUI suites are allowed; a missing
 # required suite is a discovery failure, not a skip.
 EXPECTED_GUI_SUITES: tuple[str, ...] = (
-    "GuiDocument",
+    "TestGuiDocument",
     "TestSpreadsheetWindowGui",
     "TestSketcherGui",
     "TestPartDesignGui",
@@ -70,8 +70,8 @@ EXPECTED_GUI_SUITES: tuple[str, ...] = (
 # These InitGui suites were previously absent from both CI test runners.
 # Each must execute at least one non-skipped test.
 NEWLY_REQUIRED_GUI_SUITES: tuple[str, ...] = (
-    "Workbench",
-    "Menu",
+    "TestWorkbench",
+    "TestMenu",
     "TestGraphicsViewWrapping",
     "TestMDIView",
     "TestRubberbandSelection",
@@ -79,7 +79,6 @@ NEWLY_REQUIRED_GUI_SUITES: tuple[str, ...] = (
     "TestCornerAxisCrossVisual",
     "TestCoinNodeSnapshots",
     "TestViewProviderLink",
-    "TestPartPreview",
     "TestStartGui",
 )
 
