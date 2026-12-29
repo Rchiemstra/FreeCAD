@@ -110,7 +110,7 @@ int SoFCSelectionContext::merge(
     if (ret->isSelectAll()) {
         if (!status) {
             output = ret->copy();
-            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(ret);
+            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(output);
             assert(ret);
         }
         ret->selectionIndex = ctx->selectionIndex;
@@ -128,7 +128,7 @@ int SoFCSelectionContext::merge(
         if (!status) {
             status = 1;
             output = ret->copy();
-            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(ret);
+            ret = std::dynamic_pointer_cast<SoFCSelectionContext>(output);
             assert(ret);
         }
         ret->selectionIndex.erase(idx);

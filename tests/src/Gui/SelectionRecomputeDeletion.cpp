@@ -23,6 +23,7 @@
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SelectionView.h>
+#include <Gui/Selection/SoFCSelectionContext.h>
 #include <src/App/InitApplication.h>
 
 #include <src/TimeScale.h>
@@ -33,7 +34,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -492,6 +495,40 @@ TEST_F(SelectionRecomputeDeletionTest, throwingDeletionObserversDoNotSkipCleanup
 TEST_F(SelectionRecomputeDeletionTest, mainThreadRecomputeStillCleansSelectionBeforeDestruction)
 {
     checkDeletionReplay(false, false, false, false);
+}
+
+TEST(SelectionContextMergeTest, selectAllCopyIsNarrowedWithoutChangingStoredContext)
+{
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->selectAll();
+    auto input = std::make_shared<Gui::SoFCSelectionContext>();
+    input->selectionIndex = {0};
+    Gui::SoFCSelectionContextBasePtr output = stored;
+    const int status = Gui::SoFCSelectionContext::merge(0, output, input, nullptr);
+    auto result = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(output);
+    ASSERT_TRUE(result);
+    EXPECT_NE(result, stored);
+    EXPECT_EQ(result->selectionIndex, (std::set<int> {0}));
+    EXPECT_FALSE(result->isSelectAll());
+    EXPECT_EQ(stored->selectionIndex, (std::set<int> {-1}));
+    EXPECT_TRUE(stored->isSelectAll());
+    EXPECT_EQ(status, 0);
+}
+
+TEST(SelectionContextMergeTest, intersectionCopyDoesNotChangeStoredContext)
+{
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->selectionIndex = {0, 1};
+    auto input = std::make_shared<Gui::SoFCSelectionContext>();
+    input->selectionIndex = {1};
+    Gui::SoFCSelectionContextBasePtr output = stored;
+    const int status = Gui::SoFCSelectionContext::merge(0, output, input, nullptr);
+    auto result = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(output);
+    ASSERT_TRUE(result);
+    EXPECT_NE(result, stored);
+    EXPECT_EQ(result->selectionIndex, (std::set<int> {1}));
+    EXPECT_EQ(stored->selectionIndex, (std::set<int> {0, 1}));
+    EXPECT_EQ(status, 1);
 }
 
 TEST_F(SelectionRecomputeDeletionTest, removingOneSubelementPreservesOtherRows)
