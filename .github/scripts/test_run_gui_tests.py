@@ -229,36 +229,51 @@ class ModuleWatchdogTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process groups and /proc")
     def test_timeout_kills_children_including_when_leader_exits(self):
+        def running(pid):
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+            return stat.rpartition(")")[2].split()[0] != "Z"
+
         for new_group in (False, True):
             with self.subTest(new_group=new_group):
                 with tempfile.TemporaryDirectory() as tmp:
-                    pidfile = Path(tmp) / "child.pid"
+                    pidfile = Path(tmp) / "pids"
                     script = (
-                        "import subprocess, sys, pathlib, time, os\n"
-                        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], preexec_fn=os.setpgrp if {new_group} else None)\n"
-                        f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+                        "import subprocess, sys, pathlib, os\n"
+                        f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], preexec_fn=os.setpgrp if {new_group} else None)\n"
+                        f"pidfile = pathlib.Path({str(pidfile)!r})\n"
+                        "partial = pidfile.with_suffix('.partial')\n"
+                        "partial.write_text(f'{os.getpid()} {child.pid}')\n"
+                        "partial.replace(pidfile)\n"
                         "print('child started', flush=True)\n"
                         # Leader exits, but its child keeps stdout open.
                     )
+
+                    def leader_exited(pidfile=pidfile):
+                        return pidfile.exists() and not running(int(pidfile.read_text().split()[0]))
+
+                    # The module time runs out when the leader has exited, however
+                    # long a busy machine needs to get that far.
+                    def clock():
+                        return time.monotonic() + (1e6 if leader_exited() else 0)
+
                     with mock.patch(
                         "run_gui_tests.shutil.which", return_value=None
-                    ), mock.patch.dict(os.environ, FREECAD_GUI_TEST_MODULE_TIMEOUT="0.2"):
+                    ), mock.patch(
+                        "run_gui_tests.time", mock.Mock(monotonic=clock)
+                    ), mock.patch.dict(os.environ, FREECAD_GUI_TEST_MODULE_TIMEOUT="60"):
                         with contextlib.redirect_stdout(io.StringIO()):
                             rc, _ = run_and_capture([sys.executable, "-c", script, "FakeGui"])
-                    pid = int(pidfile.read_text())
-                    status = Path(f"/proc/{pid}/stat")
-                    deadline = time.monotonic() + 1
-                    while True:
-                        try:
-                            if status.read_text().split()[2] == "Z":
-                                break
-                        except (FileNotFoundError, ProcessLookupError):
-                            break
+                    pid = int(pidfile.read_text().split()[1])
+                    deadline = time.monotonic() + 10
+                    while running(pid):
                         if time.monotonic() > deadline:
                             os.kill(pid, 9)
                             self.fail(f"child {pid} survived module timeout (rc={rc})")
                         time.sleep(0.01)
-                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(rc, 124)
 
 
 class SignalStatusTests(unittest.TestCase):
