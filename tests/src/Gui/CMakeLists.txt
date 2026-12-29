@@ -87,6 +87,7 @@ add_executable(Gui_tests_run
         ViewProviderPythonRestore.cpp
         NativeGesturePinchTest.cpp
         NavigationAnimator.cpp
+        MayaGestureNavigationStyleTest.cpp
         SoTransformDragger.cpp
         SoFCPlacementIndicatorKit.cpp
         NavigationStylePinchTest.cpp
