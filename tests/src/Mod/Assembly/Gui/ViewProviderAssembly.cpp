@@ -146,6 +146,22 @@ protected:
         explicit DragViewProvider(Gui::Document* document) { pcDocument = document; }
     };
 
+    bool ensureTaskPanel()
+    {
+        Base::Interpreter().runString("import FreeCAD as App, FreeCADGui as Gui");
+        if (!Gui::getMainWindow()) {
+            new Gui::MainWindow;
+        }
+        if (!Gui::Control().taskPanel()) {
+            auto* manager = Gui::DockWindowManager::instance();
+            auto* tasks = manager->findRegisteredDockWindow("Std_TaskView");
+            if (!tasks || !manager->addDockWindow("Tasks", tasks, Qt::RightDockWidgetArea)) {
+                return false;
+            }
+        }
+        return Gui::Control().taskPanel() != nullptr;
+    }
+
     void startMove(DragViewProvider& provider)
     {
         provider.attach(assembly);
@@ -236,16 +252,7 @@ TEST_F(AssemblyDragGuiTest, solverRefreshSkipsMissingTargets)
 TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
 {
     using namespace std::chrono_literals;
-    Base::Interpreter().runString("import FreeCAD as App, FreeCADGui as Gui");
-    if (!Gui::getMainWindow()) {
-        new Gui::MainWindow;
-    }
-    if (!Gui::Control().taskPanel()) {
-        auto* manager = Gui::DockWindowManager::instance();
-        auto* tasks = manager->findRegisteredDockWindow("Std_TaskView");
-        ASSERT_NE(tasks, nullptr);
-        ASSERT_NE(manager->addDockWindow("Tasks", tasks, Qt::RightDockWidgetArea), nullptr);
-    }
+    ASSERT_TRUE(ensureTaskPanel());
     auto preferences = App::GetApplication().GetParameterGroupByPath(
         "User parameter:BaseApp/Preferences/Mod/Assembly");
     const bool solveOnRecompute = preferences->GetBool("SolveOnRecompute", true);
@@ -366,6 +373,56 @@ TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
     drainEvents();
     EXPECT_EQ(messages.size(), 1U);
     EXPECT_FALSE(label);
+}
+
+class ClosingAssemblyView: public Gui::View3DInventor
+{
+public:
+    using Gui::View3DInventor::View3DInventor;
+    using Gui::MDIView::markDeleting;
+};
+
+TEST_F(AssemblyDragGuiTest, editCleanupDisconnectsWithoutActiveView)
+{
+    ASSERT_TRUE(ensureTaskPanel());
+    auto* view = new ClosingAssemblyView(guiDocument, nullptr);
+    ASSERT_NE(view, nullptr);
+    Gui::getMainWindow()->setActiveWindow(view);
+    Gui::Application::Instance->setActiveDocument(guiDocument);
+    document->recompute();
+    auto* provider = freecad_cast<AssemblyGui::ViewProviderAssembly*>(guiDocument->getViewProvider(assembly));
+    ASSERT_NE(provider, nullptr);
+    const auto initialSlots = guiDocument->signalActivatedViewProvider.num_slots();
+    ASSERT_TRUE(guiDocument->setEdit(provider));
+    EXPECT_EQ(guiDocument->signalActivatedViewProvider.num_slots(), initialSlots + 1);
+    QPointer<QLabel> label = Gui::Control().taskPanel()->findChild<QLabel*>(QStringLiteral("labelStatus"));
+    ASSERT_TRUE(label);
+    view->markDeleting();
+    EXPECT_EQ(guiDocument->getActiveView(), nullptr);
+    guiDocument->resetEdit();
+    EXPECT_EQ(guiDocument->signalActivatedViewProvider.num_slots(), initialSlots);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_FALSE(label);
+}
+
+TEST_F(AssemblyDragGuiTest, destructionDisconnectsActivationObserver)
+{
+    ASSERT_TRUE(ensureTaskPanel());
+    auto* view = dynamic_cast<Gui::View3DInventor*>(
+        guiDocument->createView(Gui::View3DInventor::getClassTypeId()));
+    ASSERT_NE(view, nullptr);
+    Gui::getMainWindow()->setActiveWindow(view);
+    Gui::Application::Instance->setActiveDocument(guiDocument);
+    document->recompute();
+    const auto initialSlots = guiDocument->signalActivatedViewProvider.num_slots();
+    {
+        DragViewProvider provider(guiDocument);
+        provider.attach(assembly);
+        ASSERT_TRUE(provider.setEdit(Gui::ViewProvider::Default));
+        EXPECT_EQ(guiDocument->signalActivatedViewProvider.num_slots(), initialSlots + 1);
+        provider.unsetDragger();
+    }
+    EXPECT_EQ(guiDocument->signalActivatedViewProvider.num_slots(), initialSlots);
 }
 
 int main(int argc, char** argv)
