@@ -578,6 +578,37 @@ TEST_F(SelectionRecomputeDeletionTest, removingOneSubelementPreservesOtherRows)
     EXPECT_EQ(view->selectionView->count(), 0);
 }
 
+TEST_F(SelectionRecomputeDeletionTest, removingPrefixRespectsSubobjectBoundaries)
+{
+    auto* group = static_cast<App::DocumentObjectGroup*>(
+        doc->addObject("App::DocumentObjectGroup", "Group"));
+    group->addObject(doc->addObject("App::FeatureTest", "Body"));
+    group->addObject(doc->addObject("App::FeatureTest", "BodyX"));
+    doc->addObject("App::FeatureTest", "Other");
+    const auto* name = doc->getName();
+    auto& selection = Gui::Selection();
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "BodyX.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Other", "Edge1"));
+    selection.rmvSelection(name, "Group", "Body");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Other", "Edge1", Gui::ResolveMode::NoResolve));
+
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    selection.rmvSelection(name, "Group", "Body.");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    selection.rmvSelection(name, "Group", "BodyX.Edge1");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "Body.Edge1"));
+    ASSERT_TRUE(selection.addSelection(name, "Group", "BodyX.Edge1"));
+    selection.rmvSelection(name, "Group", "");
+    EXPECT_FALSE(selection.isSelected(name, "Group", "Body.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_FALSE(selection.isSelected(name, "Group", "BodyX.Edge1", Gui::ResolveMode::NoResolve));
+    EXPECT_TRUE(selection.isSelected(name, "Other", "Edge1", Gui::ResolveMode::NoResolve));
+}
+
 TEST_F(SelectionRecomputeDeletionTest, personalSelectionSurvivesUnrelatedDeletion)
 {
     doc->addObject("App::FeatureTest", "Target");
