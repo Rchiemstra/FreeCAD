@@ -14,6 +14,7 @@
 #include "DocumentObject.h"
 #include "DocumentWouldBlock.h"
 #include "Property.h"
+#include "PropertyStandard.h"
 #include "RecomputeHandle.h"
 
 #include <Base/Console.h>
@@ -1936,6 +1937,10 @@ bool DocumentExecutionLane::executeInstantCommand(ActiveCommand& command)
                     static_cast<Property*>(property->getTypeId().createInstance()));
                 if (!copied) {
                     return false;
+                }
+                // Built-in choices are not part of the copied value, only their index is.
+                if (copied->isDerivedFrom<PropertyEnumeration>()) {
+                    copied->Paste(*property);
                 }
                 std::istringstream stream(propertyValue.copiedValue);
                 copied->restoreFromStream(stream);

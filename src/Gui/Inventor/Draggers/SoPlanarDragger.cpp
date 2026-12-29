@@ -22,6 +22,7 @@
  ******************************************************************************/
 
 #include <cassert>
+#include <cmath>
 #include <numbers>
 
 #include <Inventor/SbRotation.h>
@@ -319,30 +320,10 @@ SbBool SoPlanarDragger::setUpConnections(SbBool onoff, SbBool doitalways)
 
 SbVec3f SoPlanarDragger::roundTranslation(const SbVec3f& vecIn, float incrementIn)
 {
-    int xCount = 0;
-    float xValue = vecIn[0];
-
-    if (fabs(xValue) > (incrementIn / 2.0)) {
-        xCount = static_cast<int>(xValue / incrementIn);
-        float remainder = fmod(xValue, incrementIn);
-        if (remainder >= (incrementIn / 2.0)) {
-            xCount++;
-        }
-    }
-
+    int xCount = incrementIn == 0.0f ? 0 : static_cast<int>(std::round(vecIn[0] / incrementIn));
     translationIncrementXCount.setValue(xCount);
 
-    int yCount = 0;
-    float yValue = vecIn[1];
-
-    if (fabs(yValue) > (incrementIn / 2.0)) {
-        yCount = static_cast<int>(yValue / incrementIn);
-        float remainder = fmod(yValue, incrementIn);
-        if (remainder >= (incrementIn / 2.0)) {
-            yCount++;
-        }
-    }
-
+    int yCount = incrementIn == 0.0f ? 0 : static_cast<int>(std::round(vecIn[1] / incrementIn));
     translationIncrementYCount.setValue(yCount);
 
     SbVec3f out;

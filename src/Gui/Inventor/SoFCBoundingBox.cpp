@@ -369,7 +369,7 @@ bool Gui::isValidBBox(const SbBox3f& bbox)
 {
     const auto& maxPt = bbox.getMax();
     const auto& minPt = bbox.getMin();
-    if (maxPt[0] < minPt[0]) {
+    if (maxPt[0] < minPt[0] || maxPt[1] < minPt[1] || maxPt[2] < minPt[2]) {
         return false;
     }
     return !std::isnan(maxPt[0]) && !std::isnan(maxPt[1]) && !std::isnan(maxPt[2])

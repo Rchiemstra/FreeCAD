@@ -91,6 +91,7 @@ protected:
     SbPlaneProjector projector;
 
 private:
+    friend class DraggerRoundingTestAccessor;
     int roundIncrement(const float& radiansIn);
     SoBaseColor* buildActiveColor();
     SoBaseColor* buildColor();

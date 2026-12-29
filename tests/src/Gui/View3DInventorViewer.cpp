@@ -16,6 +16,7 @@
 #include <QMdiSubWindow>
 #include <QScopeGuard>
 
+#include <Inventor/SbBox3f.h>
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbVec3f.h>
 #include <Inventor/SbViewportRegion.h>
@@ -32,6 +33,7 @@
 #include <Gui/Application.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
+#include <Gui/Inventor/SoFCBoundingBox.h>
 #include <Gui/MainWindow.h>
 #include <Gui/Navigation/NavigationStyle.h>
 #include <Gui/View3DInventor.h>
@@ -43,6 +45,29 @@
 
 namespace
 {
+
+TEST(BoundingBoxValidity, rejectsInvertedRanges)
+{
+    EXPECT_FALSE(Gui::isValidBBox(SbBox3f(1, 0, 0, 0, 1, 1)));
+    EXPECT_FALSE(Gui::isValidBBox(SbBox3f(0, 1, 0, 1, 0, 1)));
+    EXPECT_FALSE(Gui::isValidBBox(SbBox3f(0, 0, 1, 1, 1, 0)));
+    EXPECT_FALSE(Gui::isValidBBox(SbBox3f(0, 1, 1, 1, 0, 0)));
+}
+
+TEST(BoundingBoxValidity, acceptsNormalAndRejectsNaN)
+{
+    EXPECT_TRUE(Gui::isValidBBox(SbBox3f(0, 0, 0, 1, 1, 1)));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int axis = 0; axis < 3; ++axis) {
+        SbVec3f minPt(0, 0, 0);
+        SbVec3f maxPt(1, 1, 1);
+        minPt[axis] = nan;
+        EXPECT_FALSE(Gui::isValidBBox(SbBox3f(minPt, maxPt)));
+        minPt[axis] = 0;
+        maxPt[axis] = nan;
+        EXPECT_FALSE(Gui::isValidBBox(SbBox3f(minPt, maxPt)));
+    }
+}
 
 TEST(PickVolume, rejectsNullCameraAndEmptyFrustum)
 {
