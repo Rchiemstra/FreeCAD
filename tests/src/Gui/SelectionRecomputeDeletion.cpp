@@ -531,6 +531,33 @@ TEST(SelectionContextMergeTest, intersectionCopyDoesNotChangeStoredContext)
     EXPECT_EQ(status, 1);
 }
 
+TEST(SelectionContextCopyTest, copiesRaiseAndLowerTheSharedCounter)
+{
+    auto counter = std::make_shared<int>(1);
+    auto stored = std::make_shared<Gui::SoFCSelectionContext>();
+    stored->counter = counter;
+    {
+        auto copied = std::dynamic_pointer_cast<Gui::SoFCSelectionContext>(stored->copy());
+        ASSERT_TRUE(copied);
+        EXPECT_EQ(*counter, 2);
+    }
+    EXPECT_EQ(*counter, 1);
+    stored.reset();
+    EXPECT_EQ(*counter, 0);
+
+    auto exCounter = std::make_shared<int>(1);
+    auto storedEx = std::make_shared<Gui::SoFCSelectionContextEx>();
+    storedEx->counter = exCounter;
+    {
+        auto copied = std::dynamic_pointer_cast<Gui::SoFCSelectionContextEx>(storedEx->copy());
+        ASSERT_TRUE(copied);
+        EXPECT_EQ(*exCounter, 2);
+    }
+    EXPECT_EQ(*exCounter, 1);
+    storedEx.reset();
+    EXPECT_EQ(*exCounter, 0);
+}
+
 TEST_F(SelectionRecomputeDeletionTest, removingOneSubelementPreservesOtherRows)
 {
     auto* object = doc->addObject("App::FeatureTest", "Elements");

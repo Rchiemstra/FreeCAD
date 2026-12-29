@@ -35,6 +35,18 @@ using namespace Gui;
 
 /////////////////////////////////////////////////////////////////////////////
 
+SoFCSelectionContext::SoFCSelectionContext(const SoFCSelectionContext& other)
+    : highlightIndex(other.highlightIndex)
+    , selectionIndex(other.selectionIndex)
+    , selectionColor(other.selectionColor)
+    , highlightColor(other.highlightColor)
+    , counter(other.counter)
+{
+    if (counter) {
+        *counter += 1;
+    }
+}
+
 SoFCSelectionContext::~SoFCSelectionContext()
 {
     if (counter) {

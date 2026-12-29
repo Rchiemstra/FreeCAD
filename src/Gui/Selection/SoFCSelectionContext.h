@@ -63,6 +63,8 @@ struct GuiExport SoFCSelectionContext: SoFCSelectionContextBase
     SbColor highlightColor;
     std::shared_ptr<int> counter;
 
+    SoFCSelectionContext() = default;
+    SoFCSelectionContext(const SoFCSelectionContext& other);
     ~SoFCSelectionContext() override;
 
     bool isSelected() const
