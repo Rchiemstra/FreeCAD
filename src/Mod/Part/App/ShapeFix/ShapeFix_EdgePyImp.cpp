@@ -40,6 +40,18 @@
 
 using namespace Part;
 
+namespace
+{
+bool hasShape(const TopoDS_Shape& shape)
+{
+    if (shape.IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 // returns a string which represents the object e.g. when printed in python
 std::string ShapeFix_EdgePy::representation() const
 {
@@ -72,6 +84,9 @@ PyObject* ShapeFix_EdgePy::fixRemovePCurve(PyObject* args)
     if (PyArg_ParseTuple(args, "O!O!", &TopoShapeEdgePy::Type, &edge, &TopoShapeFacePy::Type, &face)) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
         TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+        if (!hasShape(e) || !hasShape(f)) {
+            return nullptr;
+        }
 
         bool ok = getShapeFix_EdgePtr()->FixRemovePCurve(TopoDS::Edge(e), TopoDS::Face(f));
         return Py::new_reference_to(Py::Boolean(ok));
@@ -90,6 +105,9 @@ PyObject* ShapeFix_EdgePy::fixRemovePCurve(PyObject* args)
             &plm
         )) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
+        if (!hasShape(e)) {
+            return nullptr;
+        }
         Handle(Geom_Surface) surf = Handle(Geom_Surface)::DownCast(
             static_cast<GeometrySurfacePy*>(face)->getGeometryPtr()->handle()
         );
@@ -117,6 +135,9 @@ PyObject* ShapeFix_EdgePy::fixRemoveCurve3d(PyObject* args)
     }
 
     TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
+    if (!hasShape(e)) {
+        return nullptr;
+    }
     bool ok = getShapeFix_EdgePtr()->FixRemoveCurve3d(TopoDS::Edge(e));
     return Py::new_reference_to(Py::Boolean(ok));
 }
@@ -140,6 +161,9 @@ PyObject* ShapeFix_EdgePy::fixAddPCurve(PyObject* args)
         )) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
         TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+        if (!hasShape(e) || !hasShape(f)) {
+            return nullptr;
+        }
 
         bool ok = getShapeFix_EdgePtr()
                       ->FixAddPCurve(TopoDS::Edge(e), TopoDS::Face(f), Base::asBoolean(seam), prec);
@@ -162,6 +186,9 @@ PyObject* ShapeFix_EdgePy::fixAddPCurve(PyObject* args)
             &prec
         )) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
+        if (!hasShape(e)) {
+            return nullptr;
+        }
         Handle(Geom_Surface) surf = Handle(Geom_Surface)::DownCast(
             static_cast<GeometrySurfacePy*>(face)->getGeometryPtr()->handle()
         );
@@ -190,6 +217,9 @@ PyObject* ShapeFix_EdgePy::fixAddCurve3d(PyObject* args)
     }
 
     TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
+    if (!hasShape(e)) {
+        return nullptr;
+    }
     bool ok = getShapeFix_EdgePtr()->FixAddCurve3d(TopoDS::Edge(e));
     return Py::new_reference_to(Py::Boolean(ok));
 }
@@ -222,6 +252,9 @@ PyObject* ShapeFix_EdgePy::fixReversed2d(PyObject* args)
     if (PyArg_ParseTuple(args, "O!O!", &TopoShapeEdgePy::Type, &edge, &TopoShapeFacePy::Type, &face)) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
         TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+        if (!hasShape(f)) {
+            return nullptr;
+        }
 
         bool ok = getShapeFix_EdgePtr()->FixReversed2d(TopoDS::Edge(e), TopoDS::Face(f));
         return Py::new_reference_to(Py::Boolean(ok));
@@ -265,6 +298,9 @@ PyObject* ShapeFix_EdgePy::fixSameParameter(PyObject* args)
     double tolerance = 0.0;
     if (PyArg_ParseTuple(args, "O!|d", &TopoShapeEdgePy::Type, &edge, &tolerance)) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
+        if (!hasShape(e)) {
+            return nullptr;
+        }
 
         bool ok = getShapeFix_EdgePtr()->FixSameParameter(TopoDS::Edge(e), tolerance);
         return Py::new_reference_to(Py::Boolean(ok));
@@ -277,6 +313,9 @@ PyObject* ShapeFix_EdgePy::fixSameParameter(PyObject* args)
     ) {
         TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
         TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+        if (!hasShape(e)) {
+            return nullptr;
+        }
 
         bool ok = getShapeFix_EdgePtr()->FixSameParameter(TopoDS::Edge(e), TopoDS::Face(f), tolerance);
         return Py::new_reference_to(Py::Boolean(ok));

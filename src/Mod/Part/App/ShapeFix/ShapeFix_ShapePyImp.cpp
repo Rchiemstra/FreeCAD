@@ -86,6 +86,11 @@ PyObject* ShapeFix_ShapePy::perform(PyObject* args)
     }
 
     auto* tool = getShapeFix_ShapePtr();
+    if (tool->Shape().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
     Standard_Boolean ok = tool->Perform();
     warnShapeFixTolerance("Shape", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));

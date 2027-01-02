@@ -40,6 +40,27 @@ std::string ShapeFix_FixSmallFacePy::representation() const
     return "<ShapeFix_FixSmallFace object>";
 }
 
+namespace
+{
+bool hasLoadedShape(ShapeFix_FixSmallFace& tool)
+{
+    if (tool.Shape().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return false;
+    }
+    return true;
+}
+
+bool hasShape(const TopoDS_Shape& shape)
+{
+    if (shape.IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 PyObject* ShapeFix_FixSmallFacePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python wrapper
 {
     // create a new instance of ShapeFix_FacePy
@@ -74,7 +95,12 @@ PyObject* ShapeFix_FixSmallFacePy::perform(PyObject* args)
         return nullptr;
     }
 
-    getShapeFix_FixSmallFacePtr()->Perform();
+    auto* tool = getShapeFix_FixSmallFacePtr();
+    if (!hasLoadedShape(*tool)) {
+        return nullptr;
+    }
+
+    tool->Perform();
     Py_Return;
 }
 
@@ -84,7 +110,12 @@ PyObject* ShapeFix_FixSmallFacePy::fixSpotFace(PyObject* args)
         return nullptr;
     }
 
-    TopoShape sh = getShapeFix_FixSmallFacePtr()->FixSpotFace();
+    auto* tool = getShapeFix_FixSmallFacePtr();
+    if (!hasLoadedShape(*tool)) {
+        return nullptr;
+    }
+
+    TopoShape sh = tool->FixSpotFace();
     return sh.getPyObject();
 }
 
@@ -92,6 +123,10 @@ PyObject* ShapeFix_FixSmallFacePy::replaceVerticesInCaseOfSpot(PyObject* args)
 {
     PyObject* face;
     if (!PyArg_ParseTuple(args, "O!", &TopoShapeFacePy::Type, &face)) {
+        return nullptr;
+    }
+
+    if (!hasLoadedShape(*getShapeFix_FixSmallFacePtr())) {
         return nullptr;
     }
 
@@ -109,6 +144,10 @@ PyObject* ShapeFix_FixSmallFacePy::removeFacesInCaseOfSpot(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedShape(*getShapeFix_FixSmallFacePtr())) {
+        return nullptr;
+    }
+
     TopoDS_Face shape = TopoDS::Face(
         static_cast<TopoShapeFacePy*>(face)->getTopoShapePtr()->getShape()
     );
@@ -123,6 +162,10 @@ PyObject* ShapeFix_FixSmallFacePy::fixStripFace(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedShape(*getShapeFix_FixSmallFacePtr())) {
+        return nullptr;
+    }
+
     TopoShape sh = getShapeFix_FixSmallFacePtr()->FixStripFace(Base::asBoolean(wasdone));
     return sh.getPyObject();
 }
@@ -131,6 +174,10 @@ PyObject* ShapeFix_FixSmallFacePy::removeFacesInCaseOfStrip(PyObject* args)
 {
     PyObject* face;
     if (!PyArg_ParseTuple(args, "O!", &TopoShapeFacePy::Type, &face)) {
+        return nullptr;
+    }
+
+    if (!hasLoadedShape(*getShapeFix_FixSmallFacePtr())) {
         return nullptr;
     }
 
@@ -161,9 +208,11 @@ PyObject* ShapeFix_FixSmallFacePy::fixFace(PyObject* args)
         return nullptr;
     }
 
-    TopoDS_Face shape = TopoDS::Face(
-        static_cast<TopoShapeFacePy*>(face)->getTopoShapePtr()->getShape()
-    );
+    TopoDS_Shape arg = static_cast<TopoShapeFacePy*>(face)->getTopoShapePtr()->getShape();
+    if (!hasShape(arg)) {
+        return nullptr;
+    }
+    TopoDS_Face shape = TopoDS::Face(arg);
     TopoShape sh = getShapeFix_FixSmallFacePtr()->FixFace(shape);
     return sh.getPyObject();
 }
@@ -171,6 +220,10 @@ PyObject* ShapeFix_FixSmallFacePy::fixFace(PyObject* args)
 PyObject* ShapeFix_FixSmallFacePy::fixShape(PyObject* args)
 {
     if (!PyArg_ParseTuple(args, "")) {
+        return nullptr;
+    }
+
+    if (!hasLoadedShape(*getShapeFix_FixSmallFacePtr())) {
         return nullptr;
     }
 
