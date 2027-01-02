@@ -699,7 +699,7 @@ void Application::initStyleParameterManager()
 
     handlers.addHandler(
         "BaseApp/Preferences/Themes",
-        {"ThemeAccentColor1", "ThemeAccentColor2", "ThemeAccentColor2"},
+        {"ThemeAccentColor1", "ThemeAccentColor2", "ThemeAccentColor3"},
         reloadStylesheetHandler
     );
 
