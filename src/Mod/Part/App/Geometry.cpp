@@ -6862,13 +6862,13 @@ GeomArcOfCircle* createFilletGeometry(
         double sdir1 = tdir1.Cross(ref21).Dot(vn);
         double sdir2 = tdir2.Cross(-ref21).Dot(vn);
 
-        auto* ocurve1 = new GeomOffsetCurve(
+        GeomOffsetCurve ocurve1(
             Handle(Geom_Curve)::DownCast(curve1->handle()),
             (sdir1 < 0) ? radius : -radius,
             vn
         );
 
-        auto* ocurve2 = new GeomOffsetCurve(
+        GeomOffsetCurve ocurve2(
             Handle(Geom_Curve)::DownCast(curve2->handle()),
             (sdir2 < 0) ? radius : -radius,
             vn
@@ -6879,7 +6879,7 @@ GeomArcOfCircle* createFilletGeometry(
         std::vector<std::pair<Base::Vector3d, Base::Vector3d>> offsetintersectionpoints;
 
         try {
-            if (!ocurve1->intersect(ocurve2, offsetintersectionpoints)) {
+            if (!ocurve1.intersect(&ocurve2, offsetintersectionpoints)) {
                 return nullptr;
             }
         }
@@ -6954,13 +6954,10 @@ GeomArcOfCircle* createFilletGeometry(
         }
 
         // Create Arc Segment
-        auto* arc = new GeomArcOfCircle();
+        auto arc = std::make_unique<GeomArcOfCircle>();
         arc->setRadius(radDir1.Length());
         arc->setCenter(filletcenterpoint.first);
         arc->setRange(startAngle, endAngle, /*emulateCCWXY=*/true);
-
-        delete ocurve1;
-        delete ocurve2;
 
         // Before returning arc, we find pos and reverse. Note PointPos is in sketcher only so we
         // use int.
@@ -6986,7 +6983,7 @@ GeomArcOfCircle* createFilletGeometry(
         double dist2 = (refp1 - p2).Length();
         reverse = dist1 < dist2;
 
-        return arc;
+        return arc.release();
     }
 
     return nullptr;
