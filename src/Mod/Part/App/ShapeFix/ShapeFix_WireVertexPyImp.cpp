@@ -24,6 +24,7 @@
 
 #include <Mod/Part/PartGlobal.h>
 
+#include <ShapeExtend_WireData.hxx>
 #include <TopoDS.hxx>
 
 
@@ -39,6 +40,19 @@ std::string ShapeFix_WireVertexPy::representation() const
 {
     return "<ShapeFix_WireVertex object>";
 }
+
+namespace
+{
+bool hasLoadedWire(ShapeFix_WireVertex& tool)
+{
+    const auto& data = tool.WireData();
+    if (data.IsNull() || data->NbEdges() == 0) {
+        PyErr_SetString(PyExc_ValueError, "No wire is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
 
 PyObject* ShapeFix_WireVertexPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python wrapper
 {
@@ -64,13 +78,23 @@ PyObject* ShapeFix_WireVertexPy::init(PyObject* args)
     }
 
     TopoDS_Shape sh = static_cast<TopoShapePy*>(shape)->getTopoShapePtr()->getShape();
-    getShapeFix_WireVertexPtr()->Init(TopoDS::Wire(sh), prec);
+    if (sh.IsNull()) {
+        delete getShapeFix_WireVertexPtr();
+        setTwinPointer(new ShapeFix_WireVertex);
+    }
+    else {
+        getShapeFix_WireVertexPtr()->Init(TopoDS::Wire(sh), prec);
+    }
     Py_Return;
 }
 
 PyObject* ShapeFix_WireVertexPy::wire(PyObject* args)
 {
     if (!PyArg_ParseTuple(args, "")) {
+        return nullptr;
+    }
+
+    if (!hasLoadedWire(*getShapeFix_WireVertexPtr())) {
         return nullptr;
     }
 
@@ -84,6 +108,10 @@ PyObject* ShapeFix_WireVertexPy::fixSame(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedWire(*getShapeFix_WireVertexPtr())) {
+        return nullptr;
+    }
+
     int num = getShapeFix_WireVertexPtr()->FixSame();
     return Py::new_reference_to(Py::Long(num));
 }
@@ -91,6 +119,10 @@ PyObject* ShapeFix_WireVertexPy::fixSame(PyObject* args)
 PyObject* ShapeFix_WireVertexPy::fix(PyObject* args)
 {
     if (!PyArg_ParseTuple(args, "")) {
+        return nullptr;
+    }
+
+    if (!hasLoadedWire(*getShapeFix_WireVertexPtr())) {
         return nullptr;
     }
 

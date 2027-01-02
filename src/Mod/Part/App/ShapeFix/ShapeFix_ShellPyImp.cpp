@@ -101,6 +101,11 @@ PyObject* ShapeFix_ShellPy::perform(PyObject* args)
     }
 
     auto* tool = getShapeFix_ShellPtr();
+    if (tool->Shell().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
     Standard_Boolean ok = tool->Perform();
     warnShapeFixTolerance("Shell", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));
@@ -164,8 +169,14 @@ PyObject* ShapeFix_ShellPy::fixFaceOrientation(PyObject* args)
         return nullptr;
     }
 
+    TopoDS_Shape shape = static_cast<TopoShapePy*>(shell)->getTopoShapePtr()->getShape();
+    if (shape.IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
     bool ok = getShapeFix_ShellPtr()->FixFaceOrientation(
-        TopoDS::Shell(static_cast<TopoShapePy*>(shell)->getTopoShapePtr()->getShape()),
+        TopoDS::Shell(shape),
         Base::asBoolean(multiConex),
         Base::asBoolean(nonManifold)
     );

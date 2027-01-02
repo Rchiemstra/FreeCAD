@@ -84,7 +84,13 @@ PyObject* ShapeFix_SplitCommonVertexPy::perform(PyObject* args)
         return nullptr;
     }
 
-    getShapeFix_SplitCommonVertexPtr()->Perform();
+    auto* tool = getShapeFix_SplitCommonVertexPtr();
+    if (tool->Shape().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
+    tool->Perform();
     Py_Return;
 }
 

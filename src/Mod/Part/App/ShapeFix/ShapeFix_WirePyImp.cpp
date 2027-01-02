@@ -48,6 +48,18 @@ std::string ShapeFix_WirePy::representation() const
     return "<ShapeFix_Wire object>";
 }
 
+namespace
+{
+bool hasLoadedWire(ShapeFix_Wire& tool)
+{
+    if (!tool.IsLoaded()) {
+        PyErr_SetString(PyExc_ValueError, "No wire is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 PyObject* ShapeFix_WirePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python wrapper
 {
     return new ShapeFix_WirePy(nullptr);
@@ -298,6 +310,10 @@ PyObject* ShapeFix_WirePy::fixReorder(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedWire(*getShapeFix_WirePtr())) {
+        return nullptr;
+    }
+
     Standard_Boolean ok = getShapeFix_WirePtr()->FixReorder();
     return Py::new_reference_to(Py::Boolean(ok));
 }
@@ -392,6 +408,10 @@ PyObject* ShapeFix_WirePy::fixDegenerated(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedWire(*getShapeFix_WirePtr())) {
+        return nullptr;
+    }
+
     try {
         Standard_Boolean ok = num > -1 ? getShapeFix_WirePtr()->FixDegenerated(num)
                                        : getShapeFix_WirePtr()->FixDegenerated();
@@ -457,6 +477,10 @@ PyObject* ShapeFix_WirePy::fixClosed(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedWire(*getShapeFix_WirePtr())) {
+        return nullptr;
+    }
+
     Standard_Boolean ok = getShapeFix_WirePtr()->FixClosed(prec);
     return Py::new_reference_to(Py::Boolean(ok));
 }
@@ -511,6 +535,10 @@ PyObject* ShapeFix_WirePy::fixGap2d(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedWire(*getShapeFix_WirePtr())) {
+        return nullptr;
+    }
+
     try {
         Standard_Boolean ok = getShapeFix_WirePtr()->FixGap2d(num, Base::asBoolean(convert));
         return Py::new_reference_to(Py::Boolean(ok));
@@ -525,6 +553,10 @@ PyObject* ShapeFix_WirePy::fixSeam(PyObject* args)
 {
     int num;
     if (!PyArg_ParseTuple(args, "i", &num)) {
+        return nullptr;
+    }
+
+    if (!hasLoadedWire(*getShapeFix_WirePtr())) {
         return nullptr;
     }
 

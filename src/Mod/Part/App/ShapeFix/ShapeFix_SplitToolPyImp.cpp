@@ -37,6 +37,17 @@
 
 using namespace Part;
 
+namespace
+{
+bool hasShape(const TopoDS_Shape& shape)
+{
+    if (shape.IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
 
 std::string ShapeFix_SplitToolPy::representation() const
 {
@@ -86,6 +97,9 @@ PyObject* ShapeFix_SplitToolPy::splitEdge(PyObject* args)
             TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
             TopoDS_Shape v = static_cast<TopoShapePy*>(vert)->getTopoShapePtr()->getShape();
             TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+            if (!hasShape(e) || !hasShape(v) || !hasShape(f)) {
+                return nullptr;
+            }
 
             ok = getShapeFix_SplitToolPtr()->SplitEdge(
                 TopoDS::Edge(e),
@@ -118,6 +132,9 @@ PyObject* ShapeFix_SplitToolPy::splitEdge(PyObject* args)
             TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
             TopoDS_Shape v = static_cast<TopoShapePy*>(vert)->getTopoShapePtr()->getShape();
             TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+            if (!hasShape(e) || !hasShape(v) || !hasShape(f)) {
+                return nullptr;
+            }
 
             ok = getShapeFix_SplitToolPtr()->SplitEdge(
                 TopoDS::Edge(e),
@@ -170,6 +187,9 @@ PyObject* ShapeFix_SplitToolPy::cutEdge(PyObject* args)
 
     TopoDS_Shape e = static_cast<TopoShapePy*>(edge)->getTopoShapePtr()->getShape();
     TopoDS_Shape f = static_cast<TopoShapePy*>(face)->getTopoShapePtr()->getShape();
+    if (!hasShape(e)) {
+        return nullptr;
+    }
     Standard_Boolean iscutline;
     bool ok
         = getShapeFix_SplitToolPtr()->CutEdge(TopoDS::Edge(e), pend, cut, TopoDS::Face(f), iscutline);

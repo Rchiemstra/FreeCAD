@@ -37,6 +37,18 @@ std::string ShapeFix_WireframePy::representation() const
     return "<ShapeFix_Wireframe object>";
 }
 
+namespace
+{
+bool hasLoadedShape(ShapeFix_Wireframe& tool)
+{
+    if (tool.Shape().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 PyObject* ShapeFix_WireframePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python wrapper
 {
     return new ShapeFix_WireframePy(nullptr);
@@ -91,6 +103,10 @@ PyObject* ShapeFix_WireframePy::fixWireGaps(PyObject* args)
         return nullptr;
     }
 
+    if (!hasLoadedShape(*getShapeFix_WireframePtr())) {
+        return nullptr;
+    }
+
     bool ok = getShapeFix_WireframePtr()->FixWireGaps();
     return Py::new_reference_to(Py::Boolean(ok));
 }
@@ -98,6 +114,10 @@ PyObject* ShapeFix_WireframePy::fixWireGaps(PyObject* args)
 PyObject* ShapeFix_WireframePy::fixSmallEdges(PyObject* args)
 {
     if (!PyArg_ParseTuple(args, "")) {
+        return nullptr;
+    }
+
+    if (!hasLoadedShape(*getShapeFix_WireframePtr())) {
         return nullptr;
     }
 

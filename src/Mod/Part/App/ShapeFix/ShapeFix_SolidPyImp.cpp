@@ -92,6 +92,11 @@ PyObject* ShapeFix_SolidPy::perform(PyObject* args)
     }
 
     auto* tool = getShapeFix_SolidPtr();
+    if (tool->Solid().IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
     Standard_Boolean ok = tool->Perform();
     warnShapeFixTolerance("Solid", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));
@@ -105,6 +110,11 @@ PyObject* ShapeFix_SolidPy::solidFromShell(PyObject* args)
     }
 
     TopoDS_Shape shape = static_cast<TopoShapePy*>(shell)->getTopoShapePtr()->getShape();
+    if (shape.IsNull()) {
+        PyErr_SetString(PyExc_ValueError, "No shape is loaded");
+        return nullptr;
+    }
+
     TopoShape solid = getShapeFix_SolidPtr()->SolidFromShell(TopoDS::Shell(shape));
     return solid.getPyObject();
 }
