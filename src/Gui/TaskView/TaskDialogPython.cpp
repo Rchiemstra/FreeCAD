@@ -159,7 +159,11 @@ Py::Object ControlPy::showDialog(const Py::Tuple& args)
         throw Py::RuntimeError("Active task dialog found");
     }
     auto dlg = new TaskDialogPython(Py::Object(arg0));
+    QPointer<TaskDialog> guard(dlg);
     Gui::Control().showDialog(dlg, doc);
+    if (!guard) {
+        return Py::None();
+    }
     return (Py::asObject(new TaskDialogPy(dlg)));
 }
 

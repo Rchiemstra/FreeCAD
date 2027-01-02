@@ -55,6 +55,14 @@
 using namespace Gui::TaskView;
 namespace sp = std::placeholders;
 
+namespace
+{
+void finishDetachedDialog(
+    QPointer<TaskDialog>& dialog,
+    QPointer<TaskEditControl>& control,
+    TaskPanel* panel
+);
+}
 
 //**************************************************************************
 //**************************************************************************
@@ -563,22 +571,51 @@ void TaskView::transactionChangeOnDocument(const App::Document& doc, bool undo)
     bool hasDialog = foundTaskInfo != taskInfos.end() && foundTaskInfo->ActiveDialog;
 
     if (hasDialog) {
+        QPointer<TaskDialog> activeDialog = foundTaskInfo->ActiveDialog;
+        QPointer<TaskEditControl> activeCtrl = foundTaskInfo->ActiveCtrl;
+        TaskPanel* taskPanel = foundTaskInfo->taskPanel;
+
+        // Make sure that if onUndo() or onRedo() calls closeDialog() the deletion
+        // is postponed until the dialog leaves the callback.
+        activeDialog->setProperty("taskview_accept_or_reject", true);
         if (undo) {
-            foundTaskInfo->ActiveDialog->onUndo();
+            activeDialog->onUndo();
         }
         else {
-            foundTaskInfo->ActiveDialog->onRedo();
+            activeDialog->onRedo();
+        }
+
+        foundTaskInfo = std::ranges::find(taskInfos, &doc, &TaskInfo::Document);
+        if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog
+            || foundTaskInfo->ActiveDialog != activeDialog) {
+            finishDetachedDialog(activeDialog, activeCtrl, taskPanel);
+            updateWatcher();
+            return;
+        }
+
+        foundTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", QVariant());
+        if (foundTaskInfo->ActiveDialog->property("taskview_remove_dialog").isValid()) {
+            removeDialog(foundTaskInfo);
+            updateWatcher();
+            return;
         }
 
         if (foundTaskInfo->ActiveDialog->isAutoCloseOnTransactionChange()) {
-            const App::Document* docPtr = foundTaskInfo->Document;
+            foundTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", true);
             foundTaskInfo->ActiveDialog->autoClosedOnTransactionChange();
 
-            auto refreshedTaskInfo = std::ranges::find(taskInfos, docPtr, &TaskInfo::Document);
-            if (refreshedTaskInfo != taskInfos.end()) {
-                removeDialog(refreshedTaskInfo);
+            foundTaskInfo = std::ranges::find(taskInfos, &doc, &TaskInfo::Document);
+            if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog
+                || foundTaskInfo->ActiveDialog != activeDialog) {
+                finishDetachedDialog(activeDialog, activeCtrl, taskPanel);
+                updateWatcher();
+                return;
             }
-            hasDialog = false;
+
+            foundTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", QVariant());
+            removeDialog(foundTaskInfo);
+            updateWatcher();
+            return;
         }
     }
 
@@ -670,8 +707,29 @@ bool TaskView::showDialog(TaskDialog* dlg, App::Document* doc)
 
     // set as active Dialog
     taskInfo->ActiveDialog = dlg;
-    taskInfo->ActiveDialog->open();
+    QPointer<TaskDialog> activeDialog = dlg;
+    QPointer<TaskEditControl> activeCtrl = taskInfo->ActiveCtrl;
+    TaskPanel* taskPanel = taskInfo->taskPanel;
 
+    // Make sure that if open() calls closeDialog() the deletion is postponed
+    // until the dialog leaves the callback.
+    activeDialog->setProperty("taskview_accept_or_reject", true);
+    activeDialog->open();
+
+    auto refreshedTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
+    if (refreshedTaskInfo == taskInfos.end() || !refreshedTaskInfo->ActiveDialog
+        || refreshedTaskInfo->ActiveDialog != activeDialog) {
+        finishDetachedDialog(activeDialog, activeCtrl, taskPanel);
+        return false;
+    }
+
+    refreshedTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", QVariant());
+    if (refreshedTaskInfo->ActiveDialog->property("taskview_remove_dialog").isValid()) {
+        removeDialog(doc);
+        return false;
+    }
+
+    taskInfo = refreshedTaskInfo;
     // clang-format off
     // make connection to the needed signals
     connect(taskInfo->ActiveCtrl->buttonBox, &QDialogButtonBox::accepted,
@@ -686,6 +744,9 @@ bool TaskView::showDialog(TaskDialog* dlg, App::Document* doc)
 
     // This will hide whatever was shown in the taskview
     setShownTaskInfo(taskInfo);
+    if (!activeDialog) {
+        return false;
+    }
 
     saveCurrentWidth();
     getMainWindow()->updateActions();
@@ -936,6 +997,7 @@ void TaskView::setShownTaskInfo(std::vector<TaskInfo>::iterator infoIt)
 void TaskView::setShownTaskInfo(TaskIndex index)
 {
     // We assume index is in range
+    const App::Document* targetDoc = taskInfos[index].Document;
 
     int initIndex = currentIndex();
 
@@ -948,7 +1010,11 @@ void TaskView::setShownTaskInfo(TaskIndex index)
         }
     }
 
-    if (auto dialog = taskInfos[index].ActiveDialog) {
+    auto target = std::ranges::find(taskInfos, targetDoc, &TaskInfo::Document);
+    if (target == taskInfos.end()) {
+        return;
+    }
+    if (auto dialog = target->ActiveDialog) {
         dialog->activate();
     }
 }
