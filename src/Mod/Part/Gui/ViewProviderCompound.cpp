@@ -225,19 +225,16 @@ bool ViewProviderCompound::canDragObjects() const
 
 bool ViewProviderCompound::canDragObject(App::DocumentObject* obj) const
 {
-    return obj->isDerivedFrom<Part::Feature>();
+    const auto& links = getObject<Part::Compound>()->Links.getValues();
+    return std::ranges::find(links, obj) != links.end();
 }
 
 void ViewProviderCompound::dragObject(App::DocumentObject* obj)
 {
     Part::Compound* pComp = getObject<Part::Compound>();
     std::vector<App::DocumentObject*> pShapes = pComp->Links.getValues();
-    for (std::vector<App::DocumentObject*>::iterator it = pShapes.begin(); it != pShapes.end(); ++it) {
-        if (*it == obj) {
-            pShapes.erase(it);
-            pComp->Links.setValues(pShapes);
-            break;
-        }
+    if (std::erase(pShapes, obj) != 0) {
+        pComp->Links.setValues(pShapes);
     }
 }
 

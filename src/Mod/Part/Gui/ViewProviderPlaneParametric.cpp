@@ -24,6 +24,7 @@
 
 
 #include "ViewProviderPlaneParametric.h"
+#include <algorithm>
 #include <Mod/Part/App/FeatureFace.h>
 #include <Mod/Part/App/Part2DObject.h>
 
@@ -87,12 +88,8 @@ void ViewProviderFace::dragObject(App::DocumentObject* obj)
 {
     Part::Face* face = getObject<Part::Face>();
     std::vector<App::DocumentObject*> sources = face->Sources.getValues();
-    for (std::vector<App::DocumentObject*>::iterator it = sources.begin(); it != sources.end(); ++it) {
-        if (*it == obj) {
-            sources.erase(it);
-            face->Sources.setValues(sources);
-            break;
-        }
+    if (std::erase(sources, obj) != 0) {
+        face->Sources.setValues(sources);
     }
 }
 
