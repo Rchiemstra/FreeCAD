@@ -5,6 +5,7 @@
 #include <QByteArray>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <src/App/InitApplication.h>
@@ -14,6 +15,7 @@
 #include <App/DocumentObject.h>
 #include <App/Part.h>
 #include <Base/Interpreter.h>
+#include <Gui/Macro.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SelectionObject.h>
 #include <Gui/Selection/SoFCUnifiedSelection.h>
@@ -43,6 +45,32 @@ private:
     std::string _allowedName;
 };
 
+class RecordingSelectionObserver: public Gui::SelectionObserver
+{
+public:
+    RecordingSelectionObserver()
+        : Gui::SelectionObserver(true, Gui::ResolveMode::NoResolve)
+    {}
+
+    void onSelectionChanged(const Gui::SelectionChanges& msg) override
+    {
+        _events.emplace_back(msg.Type, msg.pDocName ? msg.pDocName : "");
+    }
+
+    bool saw(Gui::SelectionChanges::MsgType type, const std::string& docName) const
+    {
+        for (const auto& event : _events) {
+            if (event.first == type && event.second == docName) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    std::vector<std::pair<Gui::SelectionChanges::MsgType, std::string>> _events;
+};
+
 class SelectionTest: public ::testing::Test
 {
 protected:
@@ -57,8 +85,8 @@ protected:
         // Gui::Application in the shared binary.
         App::DocumentInitFlags createFlags;
         createFlags.createView = false;
-        _docName = App::GetApplication().getUniqueDocumentName("selection_test");
-        _doc = App::GetApplication().newDocument(_docName.c_str(), "testUser", createFlags);
+        _doc = App::GetApplication().newDocument(_creationName, "testUser", createFlags);
+        _docName = _doc->getName();
         _allowedObject = _doc->addObject("App::FeatureTest", "Allowed");
         _rejectedObject = _doc->addObject("App::FeatureTest", "Rejected");
     }
@@ -72,10 +100,25 @@ protected:
         }
     }
 
+    const char* _creationName = "selection_test";
     std::string _docName;
     App::Document* _doc {};
     App::DocumentObject* _allowedObject {};
     App::DocumentObject* _rejectedObject {};
+};
+
+class SelectionCreationNameTest: public SelectionTest
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        Gui::Test::ensureGuiApplication();
+    }
+
+    SelectionCreationNameTest()
+    {
+        _creationName = "some-thing";
+    }
 };
 
 Gui::SelectionPickPolicy::Candidate pickCandidate(
@@ -96,6 +139,141 @@ Gui::SelectionPickPolicy::Candidate pickCandidate(
 }
 
 }  // namespace
+
+TEST_F(SelectionCreationNameTest, testClearSelectionByCreationName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+    ASSERT_TRUE(selection.addSelection(_docName.c_str(), objectName));
+    ASSERT_TRUE(selection.isSelected(_docName.c_str(), objectName));
+
+    selection.clearSelection(_creationName);
+
+    EXPECT_FALSE(selection.isSelected(_docName.c_str(), objectName));
+}
+
+TEST_F(SelectionCreationNameTest, testClearPreselectionByCreationName)
+{
+    auto& selection = Gui::Selection();
+    selection.setPreselect(_docName.c_str(), _allowedObject->getNameInDocument(), "");
+    ASSERT_TRUE(selection.hasPreselection());
+
+    selection.clearSelection(_creationName);
+
+    EXPECT_FALSE(selection.hasPreselection());
+}
+
+TEST_F(SelectionCreationNameTest, testPythonClearSelectionByCreationName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+    ASSERT_TRUE(selection.addSelection(_creationName, objectName));
+    ASSERT_TRUE(selection.isSelected(_docName.c_str(), objectName));
+
+    {
+        Base::PyGILStateLocker gil;
+        std::string script = "import FreeCADGui\nFreeCADGui.Selection.clearSelection('";
+        script += _creationName;
+        script += "')\n";
+        ASSERT_EQ(PyRun_SimpleString(script.c_str()), 0);
+    }
+
+    EXPECT_FALSE(selection.isSelected(_docName.c_str(), objectName));
+}
+
+TEST_F(SelectionCreationNameTest, testClearSelectionUsesStoredNameInMacroAndNotification)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+    ASSERT_TRUE(selection.addSelection(_creationName, objectName));
+
+    RecordingSelectionObserver observer;
+    std::vector<std::string> lines;
+    {
+        Gui::MacroManager::MacroRedirector redirect(
+            [&lines](Gui::MacroManager::LineType, const char* line) { lines.emplace_back(line); });
+        selection.clearSelection(_creationName);
+    }
+
+    EXPECT_TRUE(observer.saw(Gui::SelectionChanges::ClrSelection, _docName));
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_NE(lines[0].find(_docName), std::string::npos) << lines[0];
+    EXPECT_EQ(lines[0].find(_creationName), std::string::npos) << lines[0];
+}
+
+TEST_F(SelectionCreationNameTest, testSetPreselectByCreationNameUsesStoredName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+
+    ASSERT_EQ(selection.setPreselect(_creationName, objectName, ""), 1);
+    EXPECT_STREQ(selection.getPreselection().pDocName, _docName.c_str());
+    EXPECT_TRUE(selection.hasPreselection());
+
+    EXPECT_EQ(selection.setPreselect(_docName.c_str(), objectName, ""), -1);
+    selection.clearSelection(_docName.c_str());
+    EXPECT_FALSE(selection.hasPreselection());
+
+    EXPECT_EQ(selection.setPreselect("missing-document", objectName, ""), 1);
+    EXPECT_TRUE(selection.hasPreselection());
+}
+
+TEST_F(SelectionCreationNameTest, testUpdateSelectionByCreationNameUsesStoredName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+    ASSERT_TRUE(selection.addSelection(_docName.c_str(), objectName));
+    ASSERT_EQ(selection.setPreselect(_docName.c_str(), objectName, ""), 1);
+    ASSERT_TRUE(selection.hasPreselection());
+
+    RecordingSelectionObserver observer;
+    EXPECT_TRUE(selection.updateSelection(false, _creationName, objectName, ""));
+    EXPECT_FALSE(selection.hasPreselection());
+    EXPECT_TRUE(observer.saw(Gui::SelectionChanges::HideSelection, _docName));
+    EXPECT_FALSE(selection.updateSelection(false, "missing-document", objectName, ""));
+}
+
+TEST_F(SelectionCreationNameTest, testSetSelectionNotificationUsesStoredName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+
+    RecordingSelectionObserver observer;
+    selection.setSelection(_creationName, {_allowedObject});
+
+    ASSERT_TRUE(selection.isSelected(_docName.c_str(), objectName));
+    EXPECT_TRUE(observer.saw(Gui::SelectionChanges::SetSelection, _docName));
+}
+
+TEST_F(SelectionCreationNameTest, testAddSelectionsMacroUsesStoredName)
+{
+    auto& selection = Gui::Selection();
+    const char* objectName = _allowedObject->getNameInDocument();
+    ASSERT_NE(_docName, _creationName);
+
+    std::vector<std::string> lines;
+    {
+        Gui::MacroManager::MacroRedirector redirect(
+            [&lines](Gui::MacroManager::LineType, const char* line) { lines.emplace_back(line); });
+        ASSERT_TRUE(selection.addSelections(_creationName, objectName, {"Face1", "Face2"}));
+    }
+
+    ASSERT_EQ(lines.size(), 1U);
+    EXPECT_NE(lines[0].find(_docName), std::string::npos) << lines[0];
+    EXPECT_EQ(lines[0].find(_creationName), std::string::npos) << lines[0];
+}
+
+TEST_F(SelectionCreationNameTest, testExternalGateByCreationNameAllowsDocument)
+{
+    Gui::SelectionGateFilterExternal gate(_creationName);
+    EXPECT_TRUE(gate.allow(_doc, _allowedObject, nullptr));
+}
 
 TEST_F(SelectionTest, testSelectionAllowsObjectsWhenNoGateIsInstalled)
 {
