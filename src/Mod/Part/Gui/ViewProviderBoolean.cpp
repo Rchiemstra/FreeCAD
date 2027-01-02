@@ -26,6 +26,7 @@
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <QMessageBox>
+#include <algorithm>
 #include <App/Document.h>
 #include <Gui/Application.h>
 #include <Gui/BitmapFactory.h>
@@ -366,12 +367,8 @@ void ViewProviderMultiFuse::dragObject(App::DocumentObject* obj)
 {
     Part::MultiFuse* pBool = getObject<Part::MultiFuse>();
     std::vector<App::DocumentObject*> pShapes = pBool->Shapes.getValues();
-    for (std::vector<App::DocumentObject*>::iterator it = pShapes.begin(); it != pShapes.end(); ++it) {
-        if (*it == obj) {
-            pShapes.erase(it);
-            pBool->Shapes.setValues(pShapes);
-            break;
-        }
+    if (std::erase(pShapes, obj) != 0) {
+        pBool->Shapes.setValues(pShapes);
     }
 }
 
@@ -510,12 +507,8 @@ void ViewProviderMultiCommon::dragObject(App::DocumentObject* obj)
 {
     Part::MultiCommon* pBool = getObject<Part::MultiCommon>();
     std::vector<App::DocumentObject*> pShapes = pBool->Shapes.getValues();
-    for (std::vector<App::DocumentObject*>::iterator it = pShapes.begin(); it != pShapes.end(); ++it) {
-        if (*it == obj) {
-            pShapes.erase(it);
-            pBool->Shapes.setValues(pShapes);
-            break;
-        }
+    if (std::erase(pShapes, obj) != 0) {
+        pBool->Shapes.setValues(pShapes);
     }
 }
 
