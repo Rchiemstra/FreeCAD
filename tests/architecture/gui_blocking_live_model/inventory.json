@@ -2648,6 +2648,14 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "const auto* doc = App::GetApplication().getDocument(docName);"
+    },
+    {
+      "path": "src/Gui/Selection/Selection.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "return App::GetApplication().getActiveDocument();"
     },
     {

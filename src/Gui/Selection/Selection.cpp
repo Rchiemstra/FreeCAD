@@ -70,7 +70,8 @@ namespace sp = std::placeholders;
 SelectionGateFilterExternal::SelectionGateFilterExternal(const char* docName, const char* objName)
 {
     if (docName) {
-        DocName = docName;
+        const auto* doc = App::GetApplication().getDocument(docName);
+        DocName = doc ? doc->getName() : docName;
         if (objName) {
             ObjName = objName;
         }
@@ -938,7 +939,12 @@ int SelectionSingleton::setPreselect(
         pSubName = "";
     }
 
-    if (DocName == pDocName && FeatName == pObjectName && SubName == pSubName) {
+    std::string docName = pDocName;
+    if (App::Document* pDoc = getDocument(pDocName)) {
+        docName = pDoc->getName();
+    }
+
+    if (DocName == docName && FeatName == pObjectName && SubName == pSubName) {
         return -1;  // Already preselected
     }
 
@@ -997,7 +1003,7 @@ int SelectionSingleton::setPreselect(
         mdi->restoreOverrideCursor();
     }
 
-    DocName = pDocName;
+    DocName = docName;
     FeatName = pObjectName;
     SubName = pSubName;
     hx = x;
@@ -1583,11 +1589,6 @@ bool SelectionSingleton::addSelections(
     std::ostringstream ss;
     bool anyLogged = false;
 
-    if (!logDisabled) {
-        ss << "Gui.Selection.addSelection(App.getDocument('" << pDocName << "').getObject('"
-           << pObjectName << "'),[";
-    }
-
     bool update = false;
     for (const auto& pSubName : pSubNames) {
         _SelObj temp;
@@ -1606,7 +1607,11 @@ bool SelectionSingleton::addSelections(
 
         if (!logDisabled && !temp.SubName.empty()) {
             temp.logged = true;
-            if (anyLogged) {
+            if (!anyLogged) {
+                ss << "Gui.Selection.addSelection(App.getDocument('" << temp.DocName
+                   << "').getObject('" << pObjectName << "'),[";
+            }
+            else {
                 ss << ",";
             }
             anyLogged = true;
@@ -1656,7 +1661,12 @@ bool SelectionSingleton::updateSelection(
         pSubName = "";
     }
 
-    if (DocName == pDocName && FeatName == pObjectName && SubName == pSubName) {
+    std::string docName = pDocName;
+    if (App::Document* doc = getDocument(pDocName)) {
+        docName = doc->getName();
+    }
+
+    if (DocName == docName && FeatName == pObjectName && SubName == pSubName) {
         if (show) {
             FC_TRACE("preselect signal");
             notify(SelectionChanges(SelectionChanges::SetPreselectSignal, DocName, FeatName, SubName));
@@ -1666,7 +1676,7 @@ bool SelectionSingleton::updateSelection(
         }
     }
 
-    auto pDoc = getDocument(pDocName);
+    auto pDoc = getDocument(docName.c_str());
     if (!pDoc) {
         return false;
     }
@@ -1680,7 +1690,7 @@ bool SelectionSingleton::updateSelection(
 
     SelectionChanges Chng(
         show ? SelectionChanges::ShowSelection : SelectionChanges::HideSelection,
-        pDocName,
+        docName.c_str(),
         pObjectName,
         pSubName,
         pObject->getTypeId().getName()
@@ -1963,11 +1973,11 @@ void SelectionSingleton::setSelection(const char* pDocName, const std::vector<Ap
     }
 
     bool touched = false;
+    _SelObj temp;
     for (auto obj : sel) {
         if (!obj || !obj->isAttachedToDocument()) {
             continue;
         }
-        _SelObj temp;
         int ret
             = checkSelection(pDocName, obj->getNameInDocument(), nullptr, ResolveMode::NoResolve, temp);
         if (ret != 0) {
@@ -1979,7 +1989,7 @@ void SelectionSingleton::setSelection(const char* pDocName, const std::vector<Ap
 
     if (touched) {
         _SelStackForward.clear();
-        notify(SelectionChanges(SelectionChanges::SetSelection, pDocName));
+        notify(SelectionChanges(SelectionChanges::SetSelection, temp.DocName.c_str()));
         getMainWindow()->updateActions();
     }
 }
@@ -2001,7 +2011,7 @@ void SelectionSingleton::clearSelection(const char* pDocName, bool clearPreSelec
     App::Document* pDoc;
     pDoc = getDocument(pDocName);
     if (pDoc) {
-        std::string docName = pDocName;
+        std::string docName = pDoc->getName();
         if (clearPreSelect && DocName == docName) {
             rmvPreselect();
         }
