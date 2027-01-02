@@ -86,6 +86,8 @@
 #include <Language/Translator.h>
 #include <Quarter/Quarter.h>
 
+#include <yaml-cpp/exceptions.h>
+
 #include "Application.h"
 #include "AutoSaver.h"
 #include "NotificationArea.h"
@@ -673,8 +675,18 @@ void Application::initStyleParameterManager()
         return std::format("qss:parameters/{}.yaml", hMainWindowGrp->GetASCII("Theme", "Classic"));
     };
 
+    const auto loadThemeParameters = [](StyleParameters::YamlParameterSource* source,
+                                        const std::string& path) {
+        try {
+            source->changeFilePath(path);
+        }
+        catch (const YAML::Exception& e) {
+            Base::Console().error("Failed to load theme parameters from '{}': {}\n", path, e.what());
+        }
+    };
+
     auto ownedThemeParametersSource = std::make_unique<StyleParameters::YamlParameterSource>(
-        deduceParametersFilePath(),
+        std::string{},
         StyleParameters::ParameterSource::Metadata {
             .name = QT_TR_NOOP("Theme Parameters"),
             .options = StyleParameters::ParameterSourceOption::UserEditable
@@ -682,11 +694,13 @@ void Application::initStyleParameterManager()
     );
     auto* themeParametersSource = ownedThemeParametersSource.get();
 
+    loadThemeParameters(themeParametersSource, deduceParametersFilePath());
+
     auto reloadStylesheetHandler = handlers.addDelayedHandler(
         "BaseApp/Preferences/MainWindow",
-        {"ThemeStyleParametersFiles", "Theme", "StyleSheet"},
-        [themeParametersSource, deduceParametersFilePath, this](ParameterGrp::handle hGrp) {
-            themeParametersSource->changeFilePath(deduceParametersFilePath());
+        {"ThemeStyleParametersFile", "ThemeStyleParametersFiles", "Theme", "StyleSheet"},
+        [themeParametersSource, deduceParametersFilePath, loadThemeParameters, this](ParameterGrp::handle hGrp) {
+            loadThemeParameters(themeParametersSource, deduceParametersFilePath());
             styleParameterManager()->reload();
 
             std::string sheet = hGrp->GetASCII("StyleSheet");

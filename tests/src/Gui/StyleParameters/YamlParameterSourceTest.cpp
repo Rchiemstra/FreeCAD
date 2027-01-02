@@ -28,7 +28,17 @@
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
 
+#include <QApplication>
+#include <Base/Interpreter.h>
+#include <QDynamicPropertyChangeEvent>
+#include <QEventLoop>
+#include <QTimer>
+
 #include <Gui/Application.h>
+#include <Gui/MainWindow.h>
+#include <src/App/InitApplication.h>
+
+#include "../QtApplicationEnvironment.h"
 #include <Gui/StyleParameters/ParameterManager.h>
 #include <Gui/StyleParameters/Value.h>
 
@@ -320,4 +330,137 @@ TEST_F(YamlParameterSourceTest, InvalidResourcePreservesStateBeforeValidResource
     EXPECT_EQ(source.get("ResourceParam")->value, "20px");
     EXPECT_EQ(source.all().size(), 1);
     EXPECT_TRUE(source.metadata.options.testFlag(ParameterSourceOption::ReadOnly));
+}
+
+namespace
+{
+class StyleSheetUpdate: public QEventLoop
+{
+    bool eventFilter(QObject*, QEvent* event) override
+    {
+        if (event->type() == QEvent::DynamicPropertyChange
+            && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName()
+                == "fc_currentStyleSheet") {
+            quit();
+        }
+        return false;
+    }
+};
+}  // namespace
+
+TEST_F(YamlParameterSourceTest, ThemeStartupRecoversFromMalformedYaml)
+{
+    if (!qEnvironmentVariableIsSet("FREECAD_THEME_STARTUP_CHILD")) {
+        Gui::Test::ensureGuiApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("YamlParameterSourceTest.ThemeStartupRecoversFromMalformedYaml"),
+            QStringLiteral("FREECAD_THEME_STARTUP_CHILD")
+        );
+        return;
+    }
+
+    tests::initApplication();
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/MainWindow"
+    );
+    std::ofstream(tempPath) << "Param: [";
+    preferences->SetASCII("ThemeStyleParametersFile", tempPath.string());
+    ASSERT_NO_THROW(Gui::Test::ensureGuiApplication());
+    auto* app = Gui::Application::Instance;
+    EXPECT_TRUE(app->replaceVariablesInQss(QStringLiteral("@Param")).isEmpty());
+
+    std::ofstream(tempPath) << "Param: 12px\n";
+    StyleSheetUpdate update;
+    Gui::MainWindow::getInstance()->installEventFilter(&update);
+    QTimer::singleShot(5000, &update, [&update] { update.exit(1); });
+    preferences->SetASCII("StyleSheet", "theme-startup.qss");
+    ASSERT_EQ(update.exec(), 0);
+    EXPECT_EQ(app->replaceVariablesInQss(QStringLiteral("@Param")), QStringLiteral("12px"));
+}
+
+TEST_F(YamlParameterSourceTest, ThemeReloadKeepsLastValidParameters)
+{
+    if (!qEnvironmentVariableIsSet("FREECAD_THEME_RELOAD_CHILD")) {
+        Gui::Test::ensureGuiApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("YamlParameterSourceTest.ThemeReloadKeepsLastValidParameters"),
+            QStringLiteral("FREECAD_THEME_RELOAD_CHILD")
+        );
+        return;
+    }
+
+    tests::initApplication();
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/MainWindow"
+    );
+    std::ofstream(tempPath) << "Param: 10px\n";
+    preferences->SetASCII("ThemeStyleParametersFile", tempPath.string());
+    Gui::Test::ensureGuiApplication();
+    auto* app = Gui::Application::Instance;
+    EXPECT_EQ(app->replaceVariablesInQss(QStringLiteral("@Param")), QStringLiteral("10px"));
+
+    std::ofstream(tempPath) << "Param: [";
+    StyleSheetUpdate update;
+    Gui::MainWindow::getInstance()->installEventFilter(&update);
+    QTimer::singleShot(5000, &update, [&update] { update.exit(1); });
+    preferences->SetASCII("StyleSheet", "theme-reload.qss");
+    ASSERT_EQ(update.exec(), 0);
+    EXPECT_EQ(app->replaceVariablesInQss(QStringLiteral("@Param")), QStringLiteral("10px"));
+}
+
+TEST_F(YamlParameterSourceTest, ThemeStartupRejectsRecursiveSequence)
+{
+    if (!qEnvironmentVariableIsSet("FREECAD_RECURSIVE_SEQUENCE_CHILD")) {
+        Gui::Test::ensureGuiApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("YamlParameterSourceTest.ThemeStartupRejectsRecursiveSequence"),
+            QStringLiteral("FREECAD_RECURSIVE_SEQUENCE_CHILD")
+        );
+        return;
+    }
+
+    tests::initApplication();
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/MainWindow"
+    );
+    std::ofstream(tempPath) << "Param: &loop [*loop]\n";
+    preferences->SetASCII("ThemeStyleParametersFile", tempPath.string());
+    Gui::Test::ensureGuiApplication();
+    EXPECT_TRUE(Gui::Application::Instance->replaceVariablesInQss(QStringLiteral("@Param")).isEmpty());
+}
+
+TEST_F(YamlParameterSourceTest, ThemePythonSwitchRejectsRecursiveMapping)
+{
+    if (!qEnvironmentVariableIsSet("FREECAD_RECURSIVE_MAPPING_CHILD")) {
+        Gui::Test::ensureGuiApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("YamlParameterSourceTest.ThemePythonSwitchRejectsRecursiveMapping"),
+            QStringLiteral("FREECAD_RECURSIVE_MAPPING_CHILD")
+        );
+        return;
+    }
+
+    tests::initApplication();
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/MainWindow"
+    );
+    std::ofstream(tempPath) << "Param: 17px\n";
+    preferences->SetASCII("ThemeStyleParametersFile", tempPath.string());
+    Gui::Test::ensureGuiApplication();
+
+    const auto sheet = tempDir.path() / "theme.qss";
+    const auto invalid = tempDir.path() / "recursive.yaml";
+    std::ofstream(sheet) << "QLabel { padding: @Param; }";
+    std::ofstream(invalid) << "Param: &loop {nested: [*loop]}\n";
+    StyleSheetUpdate update;
+    Gui::MainWindow::getInstance()->installEventFilter(&update);
+    QTimer::singleShot(5000, &update, [&update] { update.exit(1); });
+    preferences->SetASCII("StyleSheet", sheet.string());
+    Base::Interpreter().runString((
+        "import FreeCAD\n"
+        "FreeCAD.ParamGet('User parameter:BaseApp/Preferences/MainWindow').SetString("
+        "'ThemeStyleParametersFile', r'" + invalid.generic_string() + "')"
+    ).c_str());
+    ASSERT_EQ(update.exec(), 0);
+    EXPECT_TRUE(qApp->styleSheet().contains(QStringLiteral("QLabel { padding: 17px; }")));
 }

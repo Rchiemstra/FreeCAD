@@ -26,6 +26,7 @@
 #include "Parser.h"
 
 #include <QFile>
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <yaml-cpp/yaml.h>
@@ -35,6 +36,7 @@
 #include <ranges>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <Base/Console.h>
 #include <Base/Tools.h>
@@ -50,33 +52,38 @@ namespace
 /// Converts a YAML node to a StyleParameters expression string.
 /// Scalars are returned as-is; sequences become unnamed tuples "(a, b, ...)";
 /// maps become named tuples "(key1: val1, key2: val2, ...)". Recursive.
-std::string yamlNodeToExpression(const YAML::Node& node)
+std::string yamlNodeToExpression(const YAML::Node& node, std::vector<YAML::Node>& ancestors)
 {
     if (node.IsScalar()) {
         return node.as<std::string>();
     }
+    if (node.IsNull()) {
+        return "";
+    }
 
+    if (std::ranges::any_of(ancestors, [&](const YAML::Node& parent) { return node.is(parent); })) {
+        throw YAML::RepresentationException(node.Mark(), "Recursive theme parameter alias");
+    }
+
+    ancestors.push_back(node);
+    std::vector<std::string> parts;
+    parts.reserve(node.size());
     if (node.IsSequence()) {
-        std::vector<std::string> parts;
-        parts.reserve(node.size());
         for (const auto& element : node) {
-            parts.push_back(yamlNodeToExpression(element));
+            parts.push_back(yamlNodeToExpression(element, ancestors));
         }
-        return std::format("({})", Base::Tools::joinFormatted(parts, ", "));
     }
-
-    if (node.IsMap()) {
-        std::vector<std::string> parts;
-        parts.reserve(node.size());
+    else if (node.IsMap()) {
         for (auto it = node.begin(); it != node.end(); ++it) {
-            parts.push_back(
-                std::format("{}: {}", it->first.as<std::string>(), yamlNodeToExpression(it->second))
-            );
+            parts.push_back(std::format(
+                "{}: {}",
+                it->first.as<std::string>(),
+                yamlNodeToExpression(it->second, ancestors)
+            ));
         }
-        return std::format("({})", Base::Tools::joinFormatted(parts, ", "));
     }
-
-    return "";
+    ancestors.pop_back();
+    return std::format("({})", Base::Tools::joinFormatted(parts, ", "));
 }
 
 /// Formats a gradient tuple as QSS qlineargradient() or qradialgradient().
@@ -275,7 +282,8 @@ void YamlParameterSource::changeFilePath(const std::string& filePath)
     std::map<std::string, Parameter> loaded;
     for (auto it = root.begin(); it != root.end(); ++it) {
         const auto key = it->first.as<std::string>();
-        const auto value = yamlNodeToExpression(it->second);
+        std::vector<YAML::Node> ancestors;
+        const auto value = yamlNodeToExpression(it->second, ancestors);
 
         auto& parameter = loaded[key];
         parameter.name = key;
