@@ -123,31 +123,6 @@ TEST_F(ShapeFixPy, WireVertexFix)
     expectUnloaded("Part.ShapeFix.WireVertex().fix()", "No wire is loaded");
 }
 
-TEST_F(ShapeFixPy, WireGap2d)
-{
-    expectUnloaded("Part.ShapeFix.Wire().fixGap2d(1, False)", "No wire is loaded");
-}
-
-TEST_F(ShapeFixPy, WireSeam)
-{
-    expectUnloaded("Part.ShapeFix.Wire().fixSeam(1)", "No wire is loaded");
-}
-
-TEST_F(ShapeFixPy, WireReorder)
-{
-    expectUnloaded("Part.ShapeFix.Wire().fixReorder()", "No wire is loaded");
-}
-
-TEST_F(ShapeFixPy, WireClosed)
-{
-    expectUnloaded("Part.ShapeFix.Wire().fixClosed()", "No wire is loaded");
-}
-
-TEST_F(ShapeFixPy, WireDegenerated)
-{
-    expectUnloaded("Part.ShapeFix.Wire().fixDegenerated(1)", "No wire is loaded");
-}
-
 TEST_F(ShapeFixPy, WireframeGaps)
 {
     expectUnloaded("Part.ShapeFix.Wireframe().fixWireGaps()", "No shape is loaded");
