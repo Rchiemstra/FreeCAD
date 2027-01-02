@@ -189,7 +189,7 @@ double PropertyQuantityConstraint::getMinimum() const
     if (_ConstStruct) {
         return _ConstStruct->LowerBound;
     }
-    return std::numeric_limits<double>::min();
+    return std::numeric_limits<double>::lowest();
 }
 
 double PropertyQuantityConstraint::getMaximum() const
