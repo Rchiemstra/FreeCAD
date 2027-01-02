@@ -74,6 +74,7 @@ add_executable(Gui_tests_run
         MainWindow.cpp
         MenuShortcuts.cpp
         MDIViewSmallArea.cpp
+        TaskElementColors.cpp
         TaskViewTest.cpp
         TreeDocumentRename.cpp
         TreeWidgetDestruction.cpp

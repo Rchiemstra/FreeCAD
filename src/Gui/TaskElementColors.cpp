@@ -298,7 +298,7 @@ public:
                     if (editDoc == msg.pDocName && editObj == msg.pObjectName
                         && boost::starts_with(msg.pSubName, editSub)) {
                         const auto items = ui->elementList->findItems(
-                            QString::fromLatin1(msg.pSubName - editSub.size()),
+                            QString::fromLatin1(Data::oldElementName(msg.pSubName + editSub.size()).c_str()),
                             Qt::MatchExactly
                         );
                         for (auto item : items) {
@@ -358,7 +358,8 @@ public:
 /* TRANSLATOR Gui::TaskElementColors */
 
 ElementColors::ElementColors(ViewProviderDocumentObject* vp, bool noHide)
-    : d(new Private(vp))
+    : SelectionObserver(true, ResolveMode::NoResolve)
+    , d(new Private(vp))
 {
     d->ui->setupUi(this);
     setupConnections();
