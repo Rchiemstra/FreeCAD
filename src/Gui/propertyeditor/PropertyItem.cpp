@@ -155,6 +155,37 @@ std::string formatPlacementValue(const Base::Vector3d& pos, const Base::Vector3d
         highPrec
     );
 }
+
+// Each property clamps the submitted value independently. Keep the editor wide
+// enough to accept any value allowed by at least one selected property.
+template<typename Property, typename Editor, typename Number>
+void setEditorRange(
+    Editor* editor,
+    const std::vector<App::Property*>& properties,
+    Number min,
+    Number max,
+    Number step
+)
+{
+    auto lowerBound = max;
+    auto upperBound = min;
+    for (const auto* property : properties) {
+        const auto* limits = static_cast<const Property*>(property)->getConstraints();
+        if (!limits) {
+            editor->setRange(min, max);
+            editor->setSingleStep(step);
+            return;
+        }
+
+        lowerBound = std::min(lowerBound, static_cast<Number>(limits->LowerBound));
+        upperBound = std::max(upperBound, static_cast<Number>(limits->UpperBound));
+        if (property == properties.front()) {
+            step = static_cast<Number>(limits->StepSize);
+        }
+    }
+    editor->setRange(properties.empty() ? min : lowerBound, properties.empty() ? max : upperBound);
+    editor->setSingleStep(step);
+}
 }  // namespace
 
 
@@ -1316,24 +1347,8 @@ QWidget* PropertyIntegerConstraintItem::createEditor(
 void PropertyIntegerConstraintItem::setEditorData(QWidget* editor, const QVariant& data) const
 {
     const auto prop = static_cast<const App::PropertyIntegerConstraint*>(getFirstProperty());
-
-    const App::PropertyIntegerConstraint::Constraints* c = nullptr;
-    if (prop) {
-        c = prop->getConstraints();
-    }
-
     auto sb = qobject_cast<QSpinBox*>(editor);
-    if (c) {
-        sb->setMinimum(int(c->LowerBound));
-        sb->setMaximum(int(c->UpperBound));
-        sb->setSingleStep(int(c->StepSize));
-    }
-    else {
-        sb->setMinimum(min);
-        sb->setMaximum(max);
-        sb->setSingleStep(steps);
-    }
-
+    setEditorRange<App::PropertyIntegerConstraint>(sb, getPropertyData(), min, max, steps);
     if (prop && prop->isDerivedFrom<App::PropertyPercent>()) {
         sb->setSuffix(QStringLiteral(" %"));
     }
@@ -1528,23 +1543,7 @@ void PropertyUnitConstraintItem::setEditorData(QWidget* editor, const QVariant& 
     infield->setValue(value);
     infield->selectAll();
 
-    const auto prop = static_cast<const App::PropertyQuantityConstraint*>(getFirstProperty());
-
-    const App::PropertyQuantityConstraint::Constraints* c = nullptr;
-    if (prop) {
-        c = prop->getConstraints();
-    }
-
-    if (c) {
-        infield->setMinimum(c->LowerBound);
-        infield->setMaximum(c->UpperBound);
-        infield->setSingleStep(c->StepSize);
-    }
-    else {
-        infield->setMinimum(min);
-        infield->setMaximum(max);
-        infield->setSingleStep(steps);
-    }
+    setEditorRange<App::PropertyQuantityConstraint>(infield, getPropertyData(), min, max, steps);
 }
 
 // --------------------------------------------------------------------
@@ -1601,25 +1600,8 @@ QWidget* PropertyFloatConstraintItem::createEditor(
 
 void PropertyFloatConstraintItem::setEditorData(QWidget* editor, const QVariant& data) const
 {
-    const auto prop = static_cast<const App::PropertyFloatConstraint*>(getFirstProperty());
-
-    const App::PropertyFloatConstraint::Constraints* c = nullptr;
-    if (prop) {
-        c = prop->getConstraints();
-    }
-
     auto sb = qobject_cast<QDoubleSpinBox*>(editor);
-    if (c) {
-        sb->setMinimum(c->LowerBound);
-        sb->setMaximum(c->UpperBound);
-        sb->setSingleStep(c->StepSize);
-    }
-    else {
-        sb->setMinimum(min);
-        sb->setMaximum(max);
-        sb->setSingleStep(steps);
-    }
-
+    setEditorRange<App::PropertyFloatConstraint>(sb, getPropertyData(), min, max, steps);
     sb->setValue(data.toDouble());
 }
 

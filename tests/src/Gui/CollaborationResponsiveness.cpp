@@ -3,6 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QAbstractSpinBox>
+#include <QLineEdit>
+#include <QSpinBox>
+#include <Gui/propertyeditor/PropertyEditor.h>
 #include <QProgressBar>
 #include <QTimer>
 #include <QtTest/QTest>
@@ -668,6 +672,118 @@ TEST_F(CollaborationResponsivenessTest, propertyEditChecksUnitOfQuantity)
     }, 5000));
     EXPECT_DOUBLE_EQ(length->getValue(), 2.0);
     EXPECT_EQ(length->getUnit(), Base::Unit::Length);
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditKeepsNegativeLengths)
+{
+    static const App::PropertyLength::Constraints limits {-10.0, 10.0, 1.0};
+    auto* offset = dynamic_cast<App::PropertyLength*>(
+        _source->addDynamicProperty("App::PropertyLength", "Offset"));
+    auto* length = dynamic_cast<App::PropertyLength*>(
+        _source->addDynamicProperty("App::PropertyLength", "Length"));
+    ASSERT_NE(offset, nullptr);
+    ASSERT_NE(length, nullptr);
+    offset->setConstraints(&limits);
+    length->setConstraints(nullptr);
+
+    const auto signedValue = Gui::copyPropertyValueFromPythonRhs(*offset, "'-5 mm'");
+    const auto unlimitedValue = Gui::copyPropertyValueFromPythonRhs(*length, "'-5 mm'");
+    ASSERT_TRUE(signedValue);
+    ASSERT_TRUE(unlimitedValue);
+    const auto identity = _document->collaborationObjectIdentity(*_source);
+    const auto outcome = Gui::submitDocumentPropertyEdit(
+        *_document, {{identity, "Offset", *signedValue}, {identity, "Length", *unlimitedValue}});
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return !Gui::documentExecutionLaneBusy(*_document);
+    }, 5000));
+    EXPECT_DOUBLE_EQ(offset->getValue(), -5.0);
+    EXPECT_DOUBLE_EQ(length->getValue(), -5.0);
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditUsesNumericConstraints)
+{
+    auto* percent = dynamic_cast<App::PropertyPercent*>(
+        _source->addDynamicProperty("App::PropertyPercent", "Percent"));
+    auto* precision = dynamic_cast<App::PropertyPrecision*>(
+        _source->addDynamicProperty("App::PropertyPrecision", "Precision"));
+    ASSERT_NE(percent, nullptr);
+    ASSERT_NE(precision, nullptr);
+    auto* limits = new App::PropertyPercent::Constraints(-10, 10, 1);
+    limits->setDeletable(true);
+    percent->setConstraints(limits);
+    precision->setConstraints(nullptr);
+
+    const auto integer = Gui::copyPropertyValueFromPythonRhs(*percent, "-5");
+    const auto floating = Gui::copyPropertyValueFromPythonRhs(*precision, "-5.5");
+    ASSERT_TRUE(integer);
+    ASSERT_TRUE(floating);
+    const auto identity = _document->collaborationObjectIdentity(*_source);
+    const auto outcome = Gui::submitDocumentPropertyEdit(
+        *_document, {{identity, "Percent", *integer}, {identity, "Precision", *floating}});
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return !Gui::documentExecutionLaneBusy(*_document);
+    }, 5000));
+    EXPECT_EQ(percent->getValue(), -5);
+    EXPECT_DOUBLE_EQ(precision->getValue(), -5.5);
+}
+
+template<typename Property>
+void editMixedLimits(App::Document& document, App::DocumentObject* source,
+                     App::DocumentObject* target, const char* type, const QString& input)
+{
+    auto* limited = dynamic_cast<Property*>(source->addDynamicProperty(type, "Offset", "Test"));
+    auto* unlimited = dynamic_cast<Property*>(target->addDynamicProperty(type, "Offset", "Test"));
+    ASSERT_NE(limited, nullptr);
+    ASSERT_NE(unlimited, nullptr);
+    unlimited->setConstraints(nullptr);
+    limited->setValue(2);
+    unlimited->setValue(2);
+
+    Gui::PropertyEditor::PropertyEditor editor;
+    editor.buildUp({{"Offset", {limited, unlimited}}});
+    const auto index = editor.model()->index(0, 1, editor.model()->index(0, 0));
+    editor.openEditor(index);
+    auto* spin = qobject_cast<QAbstractSpinBox*>(editor.indexWidget(index));
+    ASSERT_NE(spin, nullptr);
+    auto* field = spin->findChild<QLineEdit*>();
+    ASSERT_NE(field, nullptr);
+    if (auto* percent = qobject_cast<QSpinBox*>(spin)) {
+        field->setText(input + percent->suffix());
+        spin->interpretText();
+    }
+    else if (qobject_cast<QDoubleSpinBox*>(spin)) {
+        field->setText(input);
+        spin->interpretText();
+    }
+    else {
+        field->setText(input);
+        QTest::keyClick(spin, Qt::Key_Return);
+    }
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return !Gui::documentExecutionLaneBusy(document);
+    }, 5000));
+    EXPECT_EQ(limited->getValue(), 0);
+    EXPECT_EQ(unlimited->getValue(), -5);
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditMixedLengthLimits)
+{
+    editMixedLimits<App::PropertyLength>(
+        *_document, _source, _target, "App::PropertyLength", QStringLiteral("-5 mm"));
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditMixedPercentLimits)
+{
+    editMixedLimits<App::PropertyPercent>(
+        *_document, _source, _target, "App::PropertyPercent", QStringLiteral("-5"));
+}
+
+TEST_F(CollaborationResponsivenessTest, propertyEditMixedPrecisionLimits)
+{
+    editMixedLimits<App::PropertyPrecision>(
+        *_document, _source, _target, "App::PropertyPrecision", QStringLiteral("-5"));
 }
 
 TEST_F(CollaborationResponsivenessTest, joinedRecomputeSharesProgressAndRespectsStatusBarPreference)

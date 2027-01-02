@@ -246,6 +246,20 @@ QString blockedReasonMessage(
             App::documentCommandSubmitResultName(outcome.result)));
 }
 
+template<typename Property>
+void copyNumericConstraints(Property& staged, const App::Property& schema)
+{
+    const auto* limits = static_cast<const Property&>(schema).getConstraints();
+    if (!limits) {
+        staged.setConstraints(nullptr);
+        return;
+    }
+
+    // The source property may own its constraints.
+    auto* copy = new typename Property::Constraints(*limits);
+    copy->setDeletable(true);
+    staged.setConstraints(copy);
+}
 }  // namespace
 
 App::DocumentCommand makeDocumentRecomputeCommand(
@@ -345,12 +359,22 @@ std::optional<std::string> copyPropertyValueFromPythonRhs(
     if (!staged) {
         return std::nullopt;
     }
-    // The new value is checked against the choices or the unit of the edited property.
+    // Validate the new value against the edited property's settings.
     if (staged->isDerivedFrom<App::PropertyEnumeration>()) {
         staged->Paste(schema);
     }
     else if (auto* quantity = freecad_cast<App::PropertyQuantity*>(staged.get())) {
         quantity->setUnit(static_cast<const App::PropertyQuantity&>(schema).getUnit());
+        if (auto* constrained = freecad_cast<App::PropertyQuantityConstraint*>(quantity)) {
+            constrained->setConstraints(
+                static_cast<const App::PropertyQuantityConstraint&>(schema).getConstraints());
+        }
+    }
+    else if (auto* integer = freecad_cast<App::PropertyIntegerConstraint*>(staged.get())) {
+        copyNumericConstraints(*integer, schema);
+    }
+    else if (auto* floating = freecad_cast<App::PropertyFloatConstraint*>(staged.get())) {
+        copyNumericConstraints(*floating, schema);
     }
 
     try {
