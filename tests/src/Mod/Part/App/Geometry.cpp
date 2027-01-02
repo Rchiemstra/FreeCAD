@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <boost/core/ignore_unused.hpp>
+#include <cmath>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
@@ -260,11 +261,9 @@ struct TrackedCurve: Curve
         return new TrackedCurve(*this);
     }
 };
-}  // namespace
-
-TEST_F(GeometryTest, FailedFilletReleasesBothOffsetCurves)
+/// A quarter circle around the origin and a straight line on the X axis. They meet at (10, 0).
+struct FilletCorner
 {
-    // The inward offset of the quarter circle has radius 1, while the offset line is at y = -9.
     Handle(TrackedCurve<Geom_Circle>) circle = new TrackedCurve<Geom_Circle>(
         gp_Ax2(gp::Origin(), gp::DZ()),
         10.0
@@ -274,33 +273,65 @@ TEST_F(GeometryTest, FailedFilletReleasesBothOffsetCurves)
         gp_Dir(-1, 0, 0)
     );
     Part::GeomArcOfCircle arc;
-    arc.setHandle(new Geom_TrimmedCurve(circle, 0.0, std::numbers::pi / 2));
     Part::GeomLineSegment line;
-    line.setHandle(new Geom_TrimmedCurve(straight, 0.0, 10.0));
-
-    const auto circleCount = circle->lifetime.use_count();
-    const auto lineCount = straight->lifetime.use_count();
     int pos1 = 0;
     int pos2 = 0;
-    bool reverse = false;
-    Base::Vector3d corner;
-    std::unique_ptr<Part::GeomArcOfCircle> fillet(Part::createFilletGeometry(
-        &arc,
-        &line,
-        Base::Vector3d(6, 8, 0),
-        Base::Vector3d(5, 0, 0),
-        9.0,
-        pos1,
-        pos2,
-        reverse,
-        corner
-    ));
 
-    ASSERT_EQ(fillet, nullptr);
-    EXPECT_EQ(pos1, 1);
-    EXPECT_EQ(pos2, 1);
-    EXPECT_EQ(circle->lifetime.use_count(), circleCount);
-    EXPECT_EQ(straight->lifetime.use_count(), lineCount);
+    FilletCorner()
+    {
+        arc.setHandle(new Geom_TrimmedCurve(circle, 0.0, std::numbers::pi / 2));
+        line.setHandle(new Geom_TrimmedCurve(straight, 0.0, 10.0));
+    }
+
+    std::unique_ptr<Part::GeomArcOfCircle> fillet(double radius)
+    {
+        bool reverse = false;
+        Base::Vector3d corner;
+        return std::unique_ptr<Part::GeomArcOfCircle>(Part::createFilletGeometry(
+            &arc,
+            &line,
+            Base::Vector3d(6, 8, 0),
+            Base::Vector3d(5, 0, 0),
+            radius,
+            pos1,
+            pos2,
+            reverse,
+            corner
+        ));
+    }
+};
+}  // namespace
+
+TEST_F(GeometryTest, FailedFilletReleasesBothOffsetCurves)
+{
+    FilletCorner corner;
+    const auto circleCount = corner.circle->lifetime.use_count();
+    const auto lineCount = corner.straight->lifetime.use_count();
+
+    // The inward offset of the quarter circle has radius 1, while the offset line is at y = -9.
+    ASSERT_EQ(corner.fillet(9.0), nullptr);
+
+    EXPECT_EQ(corner.pos1, 1);
+    EXPECT_EQ(corner.pos2, 1);
+    EXPECT_EQ(corner.circle->lifetime.use_count(), circleCount);
+    EXPECT_EQ(corner.straight->lifetime.use_count(), lineCount);
+}
+
+TEST_F(GeometryTest, FilletReleasesBothOffsetCurves)
+{
+    FilletCorner corner;
+    const auto circleCount = corner.circle->lifetime.use_count();
+    const auto lineCount = corner.straight->lifetime.use_count();
+
+    const auto fillet = corner.fillet(1.0);
+
+    // The centre is 1 away from the line and 9 away from the centre of the quarter circle.
+    ASSERT_NE(fillet, nullptr);
+    EXPECT_NEAR(fillet->getRadius(), 1.0, 1e-9);
+    EXPECT_NEAR(fillet->getCenter().x, std::sqrt(80.0), 1e-6);
+    EXPECT_NEAR(fillet->getCenter().y, 1.0, 1e-6);
+    EXPECT_EQ(corner.circle->lifetime.use_count(), circleCount);
+    EXPECT_EQ(corner.straight->lifetime.use_count(), lineCount);
 }
 
 TEST_F(GeometryTest, ClosestParameterOffsetArcEndpoints2d)
