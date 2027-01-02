@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <boost/core/ignore_unused.hpp>
+#include <memory>
 #include <numbers>
 #include <stdexcept>
 #include "Mod/Part/App/Geometry.h"
@@ -243,6 +244,63 @@ TEST_F(GeometryTest, ClosestParameterNullCurve)
     double parameter = 42.0;
     EXPECT_FALSE(curve.closestParameter(Base::Vector2d(1.0, 2.0), parameter));
     EXPECT_DOUBLE_EQ(parameter, 42.0);
+}
+
+namespace
+{
+// OCCT offsets own copies of the basis curves. Each copy shares its original's lifetime token.
+template<typename Curve>
+struct TrackedCurve: Curve
+{
+    using Curve::Curve;
+    std::shared_ptr<int> lifetime = std::make_shared<int>();
+
+    Handle(Geom_Geometry) Copy() const override
+    {
+        return new TrackedCurve(*this);
+    }
+};
+}  // namespace
+
+TEST_F(GeometryTest, FailedFilletReleasesBothOffsetCurves)
+{
+    // The inward offset of the quarter circle has radius 1, while the offset line is at y = -9.
+    Handle(TrackedCurve<Geom_Circle>) circle = new TrackedCurve<Geom_Circle>(
+        gp_Ax2(gp::Origin(), gp::DZ()),
+        10.0
+    );
+    Handle(TrackedCurve<Geom_Line>) straight = new TrackedCurve<Geom_Line>(
+        gp_Pnt(10, 0, 0),
+        gp_Dir(-1, 0, 0)
+    );
+    Part::GeomArcOfCircle arc;
+    arc.setHandle(new Geom_TrimmedCurve(circle, 0.0, std::numbers::pi / 2));
+    Part::GeomLineSegment line;
+    line.setHandle(new Geom_TrimmedCurve(straight, 0.0, 10.0));
+
+    const auto circleCount = circle->lifetime.use_count();
+    const auto lineCount = straight->lifetime.use_count();
+    int pos1 = 0;
+    int pos2 = 0;
+    bool reverse = false;
+    Base::Vector3d corner;
+    std::unique_ptr<Part::GeomArcOfCircle> fillet(Part::createFilletGeometry(
+        &arc,
+        &line,
+        Base::Vector3d(6, 8, 0),
+        Base::Vector3d(5, 0, 0),
+        9.0,
+        pos1,
+        pos2,
+        reverse,
+        corner
+    ));
+
+    ASSERT_EQ(fillet, nullptr);
+    EXPECT_EQ(pos1, 1);
+    EXPECT_EQ(pos2, 1);
+    EXPECT_EQ(circle->lifetime.use_count(), circleCount);
+    EXPECT_EQ(straight->lifetime.use_count(), lineCount);
 }
 
 TEST_F(GeometryTest, ClosestParameterOffsetArcEndpoints2d)
