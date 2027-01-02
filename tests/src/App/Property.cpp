@@ -29,6 +29,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <thread>
@@ -52,6 +53,7 @@
 #include <App/PropertyLinks.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
+#include <App/PropertyUnits.h>
 #include <App/VarSet.h>
 
 #include <src/App/InitApplication.h>
@@ -144,6 +146,18 @@ TEST(Enumeration, SetEnumsVectorPreservesSelection)
     checkEnumerationReplacement([&](App::Enumeration& value, int index) {
         value.setEnums(lists[index]);
     });
+}
+
+TEST(PropertyQuantityConstraint, limitsWithoutConstraintsCoverAllValues)
+{
+    const App::PropertyQuantityConstraint::Constraints limits {-10.0, 20.0, 1.0};
+    App::PropertyQuantityConstraint property;
+    EXPECT_EQ(property.getMinimum(), std::numeric_limits<double>::lowest());
+    EXPECT_EQ(property.getMaximum(), std::numeric_limits<double>::max());
+
+    property.setConstraints(&limits);
+    EXPECT_EQ(property.getMinimum(), -10.0);
+    EXPECT_EQ(property.getMaximum(), 20.0);
 }
 
 TEST(PropertyLink, TestSetValues)
