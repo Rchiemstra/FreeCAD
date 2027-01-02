@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include "PartTestHelpers.h"
 
 #include <src/App/InitApplication.h>
@@ -108,6 +110,26 @@ TEST_F(AttacherTest, TestCalculateAttachedPlacement)
     EXPECT_EQ(placement.getPosition().x, 0);
     EXPECT_EQ(placement.getPosition().y, 0);
     EXPECT_EQ(placement.getPosition().z, 0);
+}
+
+TEST_F(AttacherTest, InertialCSOnRationalCylinder)
+{
+    const gp_Ax2 axis(gp_Pnt(3.0, -4.0, 5.0), gp_Dir(0.0, 0.0, 1.0));
+    const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(axis, 10.0, 20.0).Shape();
+    auto support = _doc->addObject<Part::Feature>("Cylinder");
+    auto datum = _doc->addObject<Part::DatumPlane>("AttachedPlane");
+    datum->AttachmentSupport.setValue(support);
+    datum->MapMode.setValue(mmInertialCS);
+
+    support->Shape.setValue(cylinder);
+    _doc->recompute();
+    const Base::Vector3d center = datum->Placement.getValue().getPosition();
+    EXPECT_TRUE(center.IsEqual(Base::Vector3d(3.0, -4.0, 15.0), 1e-7));
+
+    support->Shape.setValue(BRepBuilderAPI_NurbsConvert(cylinder).Shape());
+    _doc->recompute();
+    const Base::Vector3d nurbsCenter = datum->Placement.getValue().getPosition();
+    EXPECT_LT((center - nurbsCenter).Length(), 1e-7);
 }
 
 TEST_F(AttacherTest, TestAllStringModesValid)

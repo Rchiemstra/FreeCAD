@@ -71,6 +71,7 @@
 #include "Attacher.h"
 #include "AttachExtension.h"
 #include "Tools.h"
+#include "VolumeProperties.h"
 
 #include <Geometry.h>
 
@@ -1073,7 +1074,7 @@ GProp_GProps AttachEngine::getInertialPropsOfShape(const std::vector<const TopoS
                         "AttachEngine::getInertialPropsOfShape: infinite shape provided"
                     );
                 }
-                BRepGProp::VolumeProperties(sh, gpr);
+                Part::Internal::volumeProperties(sh, gpr);
                 gpr_acc.Add(gpr);
             }
             return gpr_acc;
